@@ -15,5 +15,6 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
-            cd /sites/tthm.com/files/wp-content/plugins/tthm-agent
-            git pull origin main
+            cd /sites/stage.tthm.com/files/wp-content/plugins/tthm-agent
+            git fetch origin main
+            git reset --hard origin/main
