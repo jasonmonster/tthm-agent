@@ -126,6 +126,7 @@ jobs:
             git pull origin main
 ```
 
+
 8. **Activate** the plugin in WP admin on staging.
 
 Push to `main` from then on. The `deploy` zsh function handles commit \+ push.
