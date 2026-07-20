@@ -1,0 +1,101 @@
+/**
+ * TTHM Agent — admin styles.
+ */
+
+.tthm-agent-wrap .title {
+	margin-top: 2em;
+}
+
+/* Status pills */
+.tthm-status {
+	display: inline-block;
+	padding: 2px 10px;
+	border-radius: 999px;
+	font-size: 12px;
+	line-height: 1.6;
+	font-weight: 600;
+	color: #fff;
+	background: #646970;
+}
+.tthm-status-new { background: #2271b1; }
+.tthm-status-contacted { background: #b26200; }
+.tthm-status-closed { background: #50575e; }
+.tthm-status-public { background: #2271b1; }
+.tthm-status-internal { background: #7a3ea1; }
+
+/* Lead detail layout */
+.tthm-lead-grid {
+	display: grid;
+	grid-template-columns: minmax(320px, 1fr) minmax(320px, 1.2fr);
+	gap: 24px;
+	align-items: start;
+}
+@media screen and (max-width: 900px) {
+	.tthm-lead-grid { grid-template-columns: 1fr; }
+}
+.tthm-lead-card {
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+	padding: 16px 20px;
+}
+.tthm-lead-card h2:first-child { margin-top: 0; }
+
+/* Transcript */
+.tthm-transcript {
+	max-height: 640px;
+	overflow-y: auto;
+	padding-right: 6px;
+}
+.tthm-msg {
+	margin-bottom: 14px;
+	padding: 10px 14px;
+	border-radius: 8px;
+	background: #f6f7f7;
+}
+.tthm-msg-assistant { background: #eef4fb; }
+.tthm-msg-role {
+	display: block;
+	font-size: 11px;
+	text-transform: uppercase;
+	letter-spacing: .04em;
+	color: #646970;
+	margin-bottom: 4px;
+	font-weight: 600;
+}
+.tthm-msg-body { white-space: normal; }
+
+/* Sales tool */
+.tthm-sales-tool .tthm-tool-modes {
+	margin: 16px 0 8px;
+}
+.tthm-mode-tab {
+	display: inline-block;
+	margin-right: 18px;
+	font-weight: 600;
+}
+.tthm-tool-panel { max-width: 820px; }
+.tthm-tool-thread {
+	margin-top: 20px;
+	max-width: 820px;
+}
+.tthm-tool-entry {
+	border: 1px solid #dcdcde;
+	border-radius: 8px;
+	padding: 14px 18px;
+	margin-bottom: 16px;
+	background: #fff;
+}
+.tthm-tool-entry.tthm-tool-q {
+	background: #f6f7f7;
+	font-weight: 600;
+}
+.tthm-tool-entry .tthm-tool-label {
+	font-size: 11px;
+	text-transform: uppercase;
+	letter-spacing: .04em;
+	color: #646970;
+	margin-bottom: 6px;
+}
+.tthm-tool-entry .tthm-tool-answer { white-space: pre-wrap; line-height: 1.6; }
+.tthm-tool-entry.is-error { border-color: #d63638; }

@@ -1,0 +1,377 @@
+<?php
+/**
+ * Lead qualification marker parsing, record creation, and email handoff.
+ *
+ * @package TTHM_Agent
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Owns everything that happens when a conversation qualifies.
+ */
+class TTHM_Agent_Lead {
+
+	const MARKER_OPEN  = '[[TTHM_QUALIFY]]';
+	const MARKER_CLOSE = '[[/TTHM_QUALIFY]]';
+
+	/**
+	 * Leads table name.
+	 *
+	 * @return string
+	 */
+	public static function table() {
+		$t = TTHM_Agent_Activator::table_names();
+		return $t['leads'];
+	}
+
+	/**
+	 * Extract the qualification marker from assistant text.
+	 *
+	 * Returns the text with the marker removed, plus the parsed payload.
+	 * Parses defensively: a present-but-broken marker still reports present=true
+	 * with data=null so the caller can flag it rather than drop a lead.
+	 *
+	 * @param string $text Assistant reply.
+	 * @return array{clean:string,present:bool,data:array<string,mixed>|null}
+	 */
+	public static function parse_marker( $text ) {
+		$text = (string) $text;
+
+		$open  = preg_quote( self::MARKER_OPEN, '/' );
+		$close = preg_quote( self::MARKER_CLOSE, '/' );
+
+		if ( ! preg_match( '/' . $open . '(.*?)' . $close . '/s', $text, $m ) ) {
+			return array(
+				'clean'   => trim( $text ),
+				'present' => false,
+				'data'    => null,
+			);
+		}
+
+		$payload = trim( $m[1] );
+		$clean   = trim( str_replace( $m[0], '', $text ) );
+
+		$data = json_decode( $payload, true );
+		if ( ! is_array( $data ) || empty( $data['trigger'] ) ) {
+			// Present but unparseable — caller flags for review.
+			return array(
+				'clean'   => $clean,
+				'present' => true,
+				'data'    => null,
+			);
+		}
+
+		return array(
+			'clean'   => $clean,
+			'present' => true,
+			'data'    => self::sanitize_marker_data( $data ),
+		);
+	}
+
+	/**
+	 * Sanitize the fields inside a marker payload.
+	 *
+	 * @param array $data Raw decoded payload.
+	 * @return array
+	 */
+	private static function sanitize_marker_data( array $data ) {
+		$valid_triggers = array_keys( TTHM_Agent_Prompt_Builder::triggers() );
+		$trigger        = isset( $data['trigger'] ) ? sanitize_text_field( (string) $data['trigger'] ) : '';
+		if ( ! in_array( $trigger, $valid_triggers, true ) ) {
+			$trigger = 'review_needed';
+		}
+
+		$email = isset( $data['email'] ) ? sanitize_email( (string) $data['email'] ) : '';
+		if ( $email && ! is_email( $email ) ) {
+			$email = '';
+		}
+
+		return array(
+			'trigger'      => $trigger,
+			'name'         => isset( $data['name'] ) ? sanitize_text_field( (string) $data['name'] ) : '',
+			'email'        => $email,
+			'phone'        => isset( $data['phone'] ) ? sanitize_text_field( (string) $data['phone'] ) : '',
+			'organization' => isset( $data['organization'] ) ? sanitize_text_field( (string) $data['organization'] ) : '',
+			'vertical'     => isset( $data['vertical'] ) ? sanitize_text_field( (string) $data['vertical'] ) : '',
+		);
+	}
+
+	/**
+	 * Create a lead from a qualified conversation, then generate a summary and
+	 * fire the notification email.
+	 *
+	 * @param object     $conversation Conversation row.
+	 * @param array|null $data         Sanitized marker data, or null if unparseable.
+	 * @return int|false Lead id.
+	 */
+	public static function create_from_conversation( $conversation, $data ) {
+		global $wpdb;
+
+		$unparseable = is_null( $data );
+		if ( $unparseable ) {
+			$data = array(
+				'trigger'      => 'review_needed',
+				'name'         => '',
+				'email'        => '',
+				'phone'        => '',
+				'organization' => '',
+				'vertical'     => '',
+			);
+		}
+
+		$now = current_time( 'mysql', true );
+
+		$ok = $wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::table(),
+			array(
+				'conversation_id' => (int) $conversation->id,
+				'name'            => $data['name'] ?: null,
+				'email'           => $data['email'],
+				'phone'           => $data['phone'] ?: null,
+				'organization'    => $data['organization'] ?: null,
+				'vertical'        => $data['vertical'] ?: null,
+				'trigger_type'    => $data['trigger'],
+				'summary'         => null,
+				'status'          => 'new',
+				'notified_at'     => null,
+				'created_at'      => $now,
+			),
+			array( '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+		);
+
+		if ( ! $ok ) {
+			return false;
+		}
+
+		$lead_id = (int) $wpdb->insert_id;
+
+		TTHM_Agent_Conversation::mark_qualified( (int) $conversation->id, $lead_id );
+
+		// Generate a summary from the transcript (cheap second call), store it.
+		$messages = TTHM_Agent_Conversation::get_messages( (int) $conversation->id );
+		$summary  = self::generate_summary( $messages );
+		if ( $unparseable ) {
+			$prefix  = __( '[Marker could not be parsed — review this conversation manually.] ', 'tthm-agent' );
+			$summary = $prefix . $summary;
+		}
+		if ( '' !== $summary ) {
+			$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				self::table(),
+				array( 'summary' => $summary ),
+				array( 'id' => $lead_id ),
+				array( '%s' ),
+				array( '%d' )
+			);
+		}
+
+		// Notify.
+		$lead = self::get( $lead_id );
+		self::notify( $lead, $conversation, $messages );
+
+		return $lead_id;
+	}
+
+	/**
+	 * Ask the model for a 2-3 sentence summary of the conversation.
+	 *
+	 * @param array $messages Conversation history.
+	 * @return string Summary text, or '' on failure.
+	 */
+	public static function generate_summary( array $messages ) {
+		if ( empty( $messages ) ) {
+			return '';
+		}
+
+		// Flatten transcript into a single user turn for a cheap, isolated call.
+		$transcript = '';
+		foreach ( $messages as $m ) {
+			$who         = ( 'assistant' === $m['role'] ) ? 'Agent' : 'Prospect';
+			$transcript .= $who . ': ' . $m['content'] . "\n";
+		}
+
+		$system = 'You summarize a sales chat transcript for TTHM\'s sales team in 2-3 sentences: what the prospect asked about, what vertical or organization they appear to be in, and what they want next. Be concise and factual. Do not invent details that are not in the transcript.';
+
+		$client = new TTHM_Agent_Anthropic_Client();
+		$result = $client->send(
+			$system,
+			array(
+				array(
+					'role'    => 'user',
+					'content' => "Transcript:\n\n" . $transcript . "\n\nSummary:",
+				),
+			),
+			array( 'max_tokens' => 256 )
+		);
+
+		if ( empty( $result['ok'] ) || empty( $result['text'] ) ) {
+			return '';
+		}
+		return trim( $result['text'] );
+	}
+
+	/**
+	 * Send the lead notification email, with fallback handling.
+	 *
+	 * @param object $lead         Lead row.
+	 * @param object $conversation Conversation row.
+	 * @param array  $messages     Transcript.
+	 */
+	public static function notify( $lead, $conversation, $messages ) {
+		if ( ! $lead ) {
+			return;
+		}
+
+		$recipients = TTHM_Agent_Settings::notify_recipients();
+		$site_name  = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+
+		$who     = $lead->organization ? $lead->organization : ( $lead->name ? $lead->name : __( 'a website visitor', 'tthm-agent' ) );
+		$subject = sprintf(
+			/* translators: %s: organization or name. */
+			__( 'New TTHM lead — %s', 'tthm-agent' ),
+			$who
+		);
+
+		$admin_link = admin_url( 'admin.php?page=tthm-agent-leads&lead=' . (int) $lead->id );
+
+		$lines   = array();
+		$lines[] = __( 'A website visitor qualified as a lead.', 'tthm-agent' );
+		$lines[] = '';
+		$lines[] = __( 'Trigger:', 'tthm-agent' ) . ' ' . $lead->trigger_type;
+		$lines[] = __( 'Name:', 'tthm-agent' ) . ' ' . ( $lead->name ? $lead->name : '—' );
+		$lines[] = __( 'Email:', 'tthm-agent' ) . ' ' . ( $lead->email ? $lead->email : '—' );
+		$lines[] = __( 'Phone:', 'tthm-agent' ) . ' ' . ( $lead->phone ? $lead->phone : '—' );
+		$lines[] = __( 'Organization:', 'tthm-agent' ) . ' ' . ( $lead->organization ? $lead->organization : '—' );
+		$lines[] = __( 'Vertical:', 'tthm-agent' ) . ' ' . ( $lead->vertical ? $lead->vertical : '—' );
+		$lines[] = '';
+		$lines[] = __( 'Summary:', 'tthm-agent' );
+		$lines[] = $lead->summary ? $lead->summary : __( '(no summary generated)', 'tthm-agent' );
+		$lines[] = '';
+		$lines[] = __( 'View this lead in the admin:', 'tthm-agent' );
+		$lines[] = $admin_link;
+		$lines[] = '';
+		$lines[] = str_repeat( '-', 40 );
+		$lines[] = __( 'Full transcript:', 'tthm-agent' );
+		$lines[] = '';
+		foreach ( $messages as $m ) {
+			$who_label = ( 'assistant' === $m['role'] ) ? __( 'Agent', 'tthm-agent' ) : __( 'Prospect', 'tthm-agent' );
+			$lines[]   = $who_label . ': ' . $m['content'];
+			$lines[]   = '';
+		}
+
+		$body = implode( "\n", $lines );
+
+		$headers = array( 'Content-Type: text/plain; charset=UTF-8' );
+
+		/**
+		 * Filter the lead notification email arguments.
+		 *
+		 * @param array  $email { to, subject, body, headers }.
+		 * @param object $lead  Lead row.
+		 */
+		$email = apply_filters(
+			'tthm_agent_lead_email',
+			array(
+				'to'      => $recipients,
+				'subject' => $subject,
+				'body'    => $body,
+				'headers' => $headers,
+			),
+			$lead
+		);
+
+		$sent = wp_mail( $email['to'], $email['subject'], $email['body'], $email['headers'] );
+
+		if ( $sent ) {
+			global $wpdb;
+			$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				self::table(),
+				array( 'notified_at' => current_time( 'mysql', true ) ),
+				array( 'id' => (int) $lead->id ),
+				array( '%s' ),
+				array( '%d' )
+			);
+		}
+		// If not sent, notified_at stays null; the inbox surfaces the unnotified count.
+	}
+
+	/*
+	 * ---------------------------------------------------------------------
+	 * CRUD for the admin inbox
+	 * ---------------------------------------------------------------------
+	 */
+
+	/**
+	 * Get a lead by id.
+	 *
+	 * @param int $id Lead id.
+	 * @return object|null
+	 */
+	public static function get( $id ) {
+		global $wpdb;
+		$table = self::table();
+		$row   = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", (int) $id )
+		);
+		return $row ? $row : null;
+	}
+
+	/**
+	 * Valid status values.
+	 *
+	 * @return string[]
+	 */
+	public static function statuses() {
+		return array( 'new', 'contacted', 'closed' );
+	}
+
+	/**
+	 * Update a lead's status.
+	 *
+	 * @param int    $id     Lead id.
+	 * @param string $status New status.
+	 * @return bool
+	 */
+	public static function update_status( $id, $status ) {
+		if ( ! in_array( $status, self::statuses(), true ) ) {
+			return false;
+		}
+		global $wpdb;
+		return (bool) $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::table(),
+			array( 'status' => $status ),
+			array( 'id' => (int) $id ),
+			array( '%s' ),
+			array( '%d' )
+		);
+	}
+
+	/**
+	 * Count leads whose notification failed or is pending.
+	 *
+	 * @return int
+	 */
+	public static function count_unnotified() {
+		global $wpdb;
+		$table = self::table();
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			"SELECT COUNT(*) FROM {$table} WHERE notified_at IS NULL"
+		);
+	}
+
+	/**
+	 * Count leads by status.
+	 *
+	 * @param string $status Status.
+	 * @return int
+	 */
+	public static function count_by_status( $status ) {
+		global $wpdb;
+		$table = self::table();
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE status = %s", $status )
+		);
+	}
+}
