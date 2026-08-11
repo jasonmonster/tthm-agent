@@ -276,9 +276,11 @@ class TTHM_Agent_REST_API {
 
 		$qualified = false;
 		if ( $parsed['present'] ) {
-			// Re-fetch the row so counters/ids are current, then create the lead.
-			$fresh = TTHM_Agent_Conversation::get( $conversation->id );
-			$lead_id = TTHM_Agent_Lead::create_from_conversation( $fresh, $parsed['data'] );
+			// Re-fetch the row so lead_id and counters are current. Recording is
+			// idempotent per conversation: the first marker creates the lead and
+			// notifies, later ones only top up missing contact details.
+			$fresh     = TTHM_Agent_Conversation::get( $conversation->id );
+			$lead_id   = TTHM_Agent_Lead::record_from_conversation( $fresh, $parsed['data'] );
 			$qualified = (bool) $lead_id;
 		}
 

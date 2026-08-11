@@ -100,27 +100,125 @@ class TTHM_Agent_Lead {
 	}
 
 	/**
-	 * Create a lead from a qualified conversation, then generate a summary and
-	 * fire the notification email.
+	 * Record a qualification event against a conversation.
+	 *
+	 * A conversation has at most one lead. The first marker inserts the row,
+	 * generates the summary, and sends the notification once there is a way to
+	 * reach the person. Every later marker in the same conversation folds newly
+	 * supplied contact details into that same row: no second insert, no second
+	 * summary call, no second email.
 	 *
 	 * @param object     $conversation Conversation row.
 	 * @param array|null $data         Sanitized marker data, or null if unparseable.
-	 * @return int|false Lead id.
+	 * @return int|false Lead id, or false on failure.
 	 */
-	public static function create_from_conversation( $conversation, $data ) {
-		global $wpdb;
+	public static function record_from_conversation( $conversation, $data ) {
+		if ( ! is_object( $conversation ) || empty( $conversation->id ) ) {
+			return false;
+		}
 
 		$unparseable = is_null( $data );
-		if ( $unparseable ) {
-			$data = array(
-				'trigger'      => 'review_needed',
-				'name'         => '',
-				'email'        => '',
-				'phone'        => '',
-				'organization' => '',
-				'vertical'     => '',
-			);
+		$data        = self::normalize_marker_data( $data );
+
+		$existing = self::find_for_conversation( $conversation );
+		if ( $existing ) {
+			return self::update_existing( $existing, $data, $conversation );
 		}
+
+		return self::insert_new( $conversation, $data, $unparseable );
+	}
+
+	/**
+	 * Back-compat alias for the pre-dedupe entry point.
+	 *
+	 * @deprecated Use record_from_conversation().
+	 *
+	 * @param object     $conversation Conversation row.
+	 * @param array|null $data         Sanitized marker data.
+	 * @return int|false
+	 */
+	public static function create_from_conversation( $conversation, $data ) {
+		return self::record_from_conversation( $conversation, $data );
+	}
+
+	/**
+	 * Contact fields that a later marker is allowed to fill in.
+	 *
+	 * @return string[]
+	 */
+	private static function contact_fields() {
+		return array( 'name', 'email', 'phone', 'organization', 'vertical' );
+	}
+
+	/**
+	 * Give a marker payload every key, so callers can index it safely.
+	 *
+	 * @param array|null $data Sanitized payload, or null if unparseable.
+	 * @return array
+	 */
+	private static function normalize_marker_data( $data ) {
+		$defaults = array(
+			'trigger'      => 'review_needed',
+			'name'         => '',
+			'email'        => '',
+			'phone'        => '',
+			'organization' => '',
+			'vertical'     => '',
+		);
+		return is_array( $data ) ? array_merge( $defaults, $data ) : $defaults;
+	}
+
+	/**
+	 * The lead already attached to this conversation, if there is one.
+	 *
+	 * Trusts the conversation's lead_id first, then falls back to a lookup by
+	 * conversation_id so a half-finished earlier write still dedupes.
+	 *
+	 * @param object $conversation Conversation row.
+	 * @return object|null
+	 */
+	public static function find_for_conversation( $conversation ) {
+		$lead_id = isset( $conversation->lead_id ) ? (int) $conversation->lead_id : 0;
+		if ( ! $lead_id ) {
+			$lead_id = TTHM_Agent_Conversation::get_lead_id( (int) $conversation->id );
+		}
+		if ( $lead_id ) {
+			$lead = self::get( $lead_id );
+			if ( $lead ) {
+				return $lead;
+			}
+		}
+		return self::get_by_conversation_id( (int) $conversation->id );
+	}
+
+	/**
+	 * The earliest lead row belonging to a conversation.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @return object|null
+	 */
+	public static function get_by_conversation_id( $conversation_id ) {
+		global $wpdb;
+		$table = self::table();
+		$row   = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				"SELECT * FROM {$table} WHERE conversation_id = %d ORDER BY id ASC LIMIT 1",
+				(int) $conversation_id
+			)
+		);
+		return $row ? $row : null;
+	}
+
+	/**
+	 * First qualification in a conversation: insert, summarize, notify.
+	 *
+	 * @param object $conversation Conversation row.
+	 * @param array  $data         Normalized marker data.
+	 * @param bool   $unparseable  Whether the marker payload failed to parse.
+	 * @return int|false Lead id.
+	 */
+	private static function insert_new( $conversation, array $data, $unparseable ) {
+		global $wpdb;
 
 		$now = current_time( 'mysql', true );
 
@@ -148,16 +246,22 @@ class TTHM_Agent_Lead {
 
 		$lead_id = (int) $wpdb->insert_id;
 
-		TTHM_Agent_Conversation::mark_qualified( (int) $conversation->id, $lead_id );
+		// Claim the conversation atomically. Losing means a concurrent request
+		// beat us to it, so discard our row and merge into the winner instead.
+		if ( ! TTHM_Agent_Conversation::claim_lead( (int) $conversation->id, $lead_id ) ) {
+			$wpdb->delete( self::table(), array( 'id' => $lead_id ), array( '%d' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			$winner = self::get_by_conversation_id( (int) $conversation->id );
+			return $winner ? self::update_existing( $winner, $data, $conversation ) : false;
+		}
 
-		// Generate a summary from the transcript (cheap second call), store it.
+		// One summary call per conversation, on the turn the lead is created.
 		$messages = TTHM_Agent_Conversation::get_messages( (int) $conversation->id );
 		$summary  = self::generate_summary( $messages );
 		if ( $unparseable ) {
 			$prefix  = __( '[Marker could not be parsed — review this conversation manually.] ', 'tthm-agent' );
 			$summary = $prefix . $summary;
 		}
-		if ( '' !== $summary ) {
+		if ( '' !== trim( (string) $summary ) ) {
 			$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 				self::table(),
 				array( 'summary' => $summary ),
@@ -167,11 +271,99 @@ class TTHM_Agent_Lead {
 			);
 		}
 
-		// Notify.
-		$lead = self::get( $lead_id );
-		self::notify( $lead, $conversation, $messages );
+		self::maybe_notify( self::get( $lead_id ), $conversation );
 
 		return $lead_id;
+	}
+
+	/**
+	 * A repeat marker in a conversation that already has a lead.
+	 *
+	 * Fills blank contact fields, upgrades a placeholder trigger, and releases
+	 * the held notification if this is the turn contact info finally arrived.
+	 * Never inserts, never re-summarizes.
+	 *
+	 * @param object $lead         Existing lead row.
+	 * @param array  $data         Normalized marker data.
+	 * @param object $conversation Conversation row.
+	 * @return int Lead id.
+	 */
+	private static function update_existing( $lead, array $data, $conversation ) {
+		global $wpdb;
+
+		$lead_id = (int) $lead->id;
+		$fields  = array();
+		$formats = array();
+
+		foreach ( self::contact_fields() as $field ) {
+			$incoming = trim( (string) $data[ $field ] );
+			$current  = isset( $lead->$field ) ? trim( (string) $lead->$field ) : '';
+			if ( '' !== $incoming && '' === $current ) {
+				$fields[ $field ] = $incoming;
+				$formats[]        = '%s';
+			}
+		}
+
+		// A real trigger supersedes the placeholder written by a broken marker.
+		if ( 'review_needed' === $lead->trigger_type && 'review_needed' !== $data['trigger'] ) {
+			$fields['trigger_type'] = $data['trigger'];
+			$formats[]              = '%s';
+		}
+
+		if ( $fields ) {
+			$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				self::table(),
+				$fields,
+				array( 'id' => $lead_id ),
+				$formats,
+				array( '%d' )
+			);
+			$lead = self::get( $lead_id );
+		}
+
+		// Keep the conversation pointed at this lead if it somehow lost the link.
+		TTHM_Agent_Conversation::claim_lead( (int) $conversation->id, $lead_id );
+
+		self::maybe_notify( $lead, $conversation );
+
+		return $lead_id;
+	}
+
+	/**
+	 * Send the one notification for a lead, when it is worth sending.
+	 *
+	 * Skipped if the lead was already notified, or if there is still no way to
+	 * reach the person. An un-notified lead sits in the admin inbox and counts
+	 * toward the unnotified badge, so nothing is lost when contact never comes.
+	 *
+	 * @param object|null $lead         Lead row.
+	 * @param object      $conversation Conversation row.
+	 * @return bool Whether a send was attempted.
+	 */
+	public static function maybe_notify( $lead, $conversation ) {
+		if ( ! $lead || ! empty( $lead->notified_at ) ) {
+			return false;
+		}
+		if ( ! self::has_contact( $lead ) ) {
+			return false;
+		}
+
+		$messages = TTHM_Agent_Conversation::get_messages( (int) $lead->conversation_id );
+		self::notify( $lead, $conversation, $messages );
+		return true;
+	}
+
+	/**
+	 * Whether a lead carries a way to reach the person.
+	 *
+	 * @param object|null $lead Lead row.
+	 * @return bool
+	 */
+	public static function has_contact( $lead ) {
+		if ( ! $lead ) {
+			return false;
+		}
+		return '' !== trim( (string) $lead->email ) || '' !== trim( (string) $lead->phone );
 	}
 
 	/**

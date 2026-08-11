@@ -212,23 +212,54 @@ class TTHM_Agent_Conversation {
 	}
 
 	/**
-	 * Flag a conversation as qualified and link its lead.
+	 * Attach a lead to a conversation, once.
+	 *
+	 * The UPDATE only matches while the conversation has no lead attached, so
+	 * two concurrent requests can never both believe they created the lead. A
+	 * conversation keeps the first lead it is given for its whole lifetime.
 	 *
 	 * @param int $conversation_id Conversation id.
 	 * @param int $lead_id         Lead id.
+	 * @return bool True if this call claimed the conversation.
+	 */
+	public static function claim_lead( $conversation_id, $lead_id ) {
+		global $wpdb;
+		$table = self::table();
+		$rows  = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				"UPDATE {$table} SET qualified = 1, lead_id = %d WHERE id = %d AND ( lead_id IS NULL OR lead_id = 0 )",
+				(int) $lead_id,
+				(int) $conversation_id
+			)
+		);
+		return (int) $rows > 0;
+	}
+
+	/**
+	 * The lead id already attached to a conversation, read fresh.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @return int Lead id, or 0 if none.
+	 */
+	public static function get_lead_id( $conversation_id ) {
+		global $wpdb;
+		$table = self::table();
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "SELECT lead_id FROM {$table} WHERE id = %d", (int) $conversation_id )
+		);
+	}
+
+	/**
+	 * Flag a conversation as qualified and link its lead.
+	 *
+	 * @deprecated Use claim_lead(), which refuses to overwrite an existing lead.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @param int $lead_id         Lead id.
+	 * @return bool
 	 */
 	public static function mark_qualified( $conversation_id, $lead_id ) {
-		global $wpdb;
-		$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			self::table(),
-			array(
-				'qualified' => 1,
-				'lead_id'   => (int) $lead_id,
-			),
-			array( 'id' => (int) $conversation_id ),
-			array( '%d', '%d' ),
-			array( '%d' )
-		);
+		return self::claim_lead( $conversation_id, $lead_id );
 	}
 
 	/**
