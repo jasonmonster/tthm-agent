@@ -111,25 +111,29 @@ class TTHM_Agent_Conversation {
 	 * @param int      $conversation_id Conversation id.
 	 * @param string   $role            'user' | 'assistant'.
 	 * @param string   $content         Message text.
-	 * @param int|null $input_tokens    Input tokens (assistant turn only).
+	 * @param int|null $input_tokens    Uncached input tokens (assistant turn only).
 	 * @param int|null $output_tokens   Output tokens (assistant turn only).
+	 * @param int|null $cache_write     Tokens written to the prompt cache.
+	 * @param int|null $cache_read      Tokens read from the prompt cache.
 	 * @return int|false Message id.
 	 */
-	public static function add_message( $conversation_id, $role, $content, $input_tokens = null, $output_tokens = null ) {
+	public static function add_message( $conversation_id, $role, $content, $input_tokens = null, $output_tokens = null, $cache_write = null, $cache_read = null ) {
 		global $wpdb;
 		$now = current_time( 'mysql', true );
 
 		$ok = $wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			self::messages_table(),
 			array(
-				'conversation_id' => (int) $conversation_id,
-				'role'            => ( 'assistant' === $role ) ? 'assistant' : 'user',
-				'content'         => (string) $content,
-				'input_tokens'    => is_null( $input_tokens ) ? null : (int) $input_tokens,
-				'output_tokens'   => is_null( $output_tokens ) ? null : (int) $output_tokens,
-				'created_at'      => $now,
+				'conversation_id'    => (int) $conversation_id,
+				'role'               => ( 'assistant' === $role ) ? 'assistant' : 'user',
+				'content'            => (string) $content,
+				'input_tokens'       => is_null( $input_tokens ) ? null : (int) $input_tokens,
+				'output_tokens'      => is_null( $output_tokens ) ? null : (int) $output_tokens,
+				'cache_write_tokens' => is_null( $cache_write ) ? null : (int) $cache_write,
+				'cache_read_tokens'  => is_null( $cache_read ) ? null : (int) $cache_read,
+				'created_at'         => $now,
 			),
-			array( '%d', '%s', '%s', '%d', '%d', '%s' )
+			array( '%d', '%s', '%s', '%d', '%d', '%d', '%d', '%s' )
 		);
 
 		if ( ! $ok ) {
@@ -233,6 +237,59 @@ class TTHM_Agent_Conversation {
 			)
 		);
 		return (int) $rows > 0;
+	}
+
+	/**
+	 * Claim the one-time engagement nudge for a conversation.
+	 *
+	 * Atomic in the same way claim_lead() is: the UPDATE only matches while the
+	 * flag is still clear, so two requests arriving together cannot both decide
+	 * to nudge. Returns true only for the caller that actually set it.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @return bool True if this call claimed the nudge.
+	 */
+	public static function claim_nudge( $conversation_id ) {
+		global $wpdb;
+		$table = self::table();
+		$rows  = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				"UPDATE {$table} SET nudged = 1 WHERE id = %d AND nudged = 0",
+				(int) $conversation_id
+			)
+		);
+		return (int) $rows > 0;
+	}
+
+	/**
+	 * Hand the nudge back after a turn that never completed.
+	 *
+	 * Without this a failed API call would silently spend the one nudge the
+	 * conversation gets, and the visitor would never be offered a handoff.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @return void
+	 */
+	public static function release_nudge( $conversation_id ) {
+		global $wpdb;
+		$table = self::table();
+		$wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "UPDATE {$table} SET nudged = 0 WHERE id = %d", (int) $conversation_id )
+		);
+	}
+
+	/**
+	 * Whether the nudge has already fired for a conversation.
+	 *
+	 * @param int $conversation_id Conversation id.
+	 * @return bool
+	 */
+	public static function was_nudged( $conversation_id ) {
+		global $wpdb;
+		$table = self::table();
+		return (bool) (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "SELECT nudged FROM {$table} WHERE id = %d", (int) $conversation_id )
+		);
 	}
 
 	/**

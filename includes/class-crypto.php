@@ -130,13 +130,31 @@ class TTHM_Agent_Crypto {
 		$plaintext = trim( (string) $plaintext );
 		if ( '' === $plaintext ) {
 			delete_option( TTHM_Agent_Settings::OPT_API_KEY );
+			delete_option( TTHM_Agent_Settings::OPT_KEY_SET_AT );
+			delete_option( TTHM_Agent_Settings::OPT_KEY_REJECTED );
 			return true;
 		}
+
 		$bundle = self::encrypt( $plaintext );
 		if ( false === $bundle ) {
 			return false;
 		}
-		return update_option( TTHM_Agent_Settings::OPT_API_KEY, $bundle, false );
+
+		$stored = update_option( TTHM_Agent_Settings::OPT_API_KEY, $bundle, false );
+
+		if ( $stored ) {
+			// Storing a key starts the expiry clock, so rotating resets it without
+			// anyone having to remember a date. Kept in its own option rather than
+			// the settings array, which the settings form rebuilds from defaults
+			// on every save and would otherwise wipe.
+			// Same clock the expiry maths reads, so the two can never disagree.
+			update_option( TTHM_Agent_Settings::OPT_KEY_SET_AT, TTHM_Agent_Settings::now(), false );
+
+			// A fresh key deserves a fresh benefit of the doubt.
+			delete_option( TTHM_Agent_Settings::OPT_KEY_REJECTED );
+		}
+
+		return $stored;
 	}
 
 	/**

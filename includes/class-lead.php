@@ -110,12 +110,23 @@ class TTHM_Agent_Lead {
 	 *
 	 * @param object     $conversation Conversation row.
 	 * @param array|null $data         Sanitized marker data, or null if unparseable.
+	 * @param array      $options      'summarize' => bool, 'summary' => string.
 	 * @return int|false Lead id, or false on failure.
 	 */
-	public static function record_from_conversation( $conversation, $data ) {
+	public static function record_from_conversation( $conversation, $data, $options = array() ) {
 		if ( ! is_object( $conversation ) || empty( $conversation->id ) ) {
 			return false;
 		}
+
+		$options = wp_parse_args(
+			$options,
+			array(
+				// Generating a summary costs an API call. The over-budget path
+				// switches it off and supplies its own text instead.
+				'summarize' => true,
+				'summary'   => '',
+			)
+		);
 
 		$unparseable = is_null( $data );
 		$data        = self::normalize_marker_data( $data );
@@ -125,7 +136,47 @@ class TTHM_Agent_Lead {
 			return self::update_existing( $existing, $data, $conversation );
 		}
 
-		return self::insert_new( $conversation, $data, $unparseable );
+		return self::insert_new( $conversation, $data, $unparseable, $options );
+	}
+
+	/**
+	 * Pull contact details out of a raw message.
+	 *
+	 * Used only when the agent is over budget and cannot ask the model to do it.
+	 * Deliberately conservative: an email address and a phone number have shapes
+	 * worth trusting, a name and an organization do not, so those are left empty
+	 * rather than guessed at. Sales gets the transcript either way.
+	 *
+	 * @param string $text Visitor message.
+	 * @return array{name:string,email:string,phone:string,organization:string,vertical:string}
+	 */
+	public static function extract_contact( $text ) {
+		$text  = (string) $text;
+		$email = '';
+		$phone = '';
+
+		if ( preg_match( '/[A-Z0-9._%%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $text, $m ) ) {
+			$candidate = sanitize_email( $m[0] );
+			if ( $candidate && is_email( $candidate ) ) {
+				$email = $candidate;
+			}
+		}
+
+		// North American shapes, with or without punctuation and country code.
+		if ( preg_match( '/(?:\+?1[\s.\-]*)?\(?\d{3}\)?[\s.\-]*\d{3}[\s.\-]*\d{4}/', $text, $m ) ) {
+			$digits = preg_replace( '/\D/', '', $m[0] );
+			if ( strlen( $digits ) >= 10 && strlen( $digits ) <= 11 ) {
+				$phone = sanitize_text_field( trim( $m[0] ) );
+			}
+		}
+
+		return array(
+			'name'         => '',
+			'email'        => $email,
+			'phone'        => $phone,
+			'organization' => '',
+			'vertical'     => '',
+		);
 	}
 
 	/**
@@ -217,8 +268,16 @@ class TTHM_Agent_Lead {
 	 * @param bool   $unparseable  Whether the marker payload failed to parse.
 	 * @return int|false Lead id.
 	 */
-	private static function insert_new( $conversation, array $data, $unparseable ) {
+	private static function insert_new( $conversation, array $data, $unparseable, $options = array() ) {
 		global $wpdb;
+
+		$options = wp_parse_args(
+			$options,
+			array(
+				'summarize' => true,
+				'summary'   => '',
+			)
+		);
 
 		$now = current_time( 'mysql', true );
 
@@ -256,7 +315,9 @@ class TTHM_Agent_Lead {
 
 		// One summary call per conversation, on the turn the lead is created.
 		$messages = TTHM_Agent_Conversation::get_messages( (int) $conversation->id );
-		$summary  = self::generate_summary( $messages );
+		$summary  = $options['summarize']
+			? self::generate_summary( $messages )
+			: (string) $options['summary'];
 		if ( $unparseable ) {
 			$prefix  = __( '[Marker could not be parsed — review this conversation manually.] ', 'tthm-agent' );
 			$summary = $prefix . $summary;
@@ -345,6 +406,18 @@ class TTHM_Agent_Lead {
 			return false;
 		}
 		if ( ! self::has_contact( $lead ) ) {
+			// Deliberate, not a failure: there is no way to reach this person yet.
+			// Logged because "no email arrived" otherwise looks identical to a
+			// broken mailer, and the two need very different fixes.
+			TTHM_Agent_Log::add(
+				'lead_notification_held',
+				array(
+					'lead_id' => (int) $lead->id,
+					'trigger' => $lead->trigger_type,
+					'reason'  => 'no email or phone on the lead yet',
+				),
+				'info'
+			);
 			return false;
 		}
 
@@ -474,7 +547,31 @@ class TTHM_Agent_Lead {
 			$lead
 		);
 
+		// wp_mail() returns false without saying why. The wp_mail_failed action
+		// carries the underlying PHPMailer error, which is the part worth having
+		// when a host silently drops mail.
+		$mail_error = '';
+		$capture    = static function ( $wp_error ) use ( &$mail_error ) {
+			if ( is_wp_error( $wp_error ) ) {
+				$mail_error = $wp_error->get_error_message();
+			}
+		};
+		add_action( 'wp_mail_failed', $capture );
+
 		$sent = wp_mail( $email['to'], $email['subject'], $email['body'], $email['headers'] );
+
+		remove_action( 'wp_mail_failed', $capture );
+
+		if ( ! $sent ) {
+			TTHM_Agent_Log::add(
+				'lead_email_failed',
+				array(
+					'lead_id'    => (int) $lead->id,
+					'recipients' => implode( ', ', (array) $email['to'] ),
+					'detail'     => '' !== $mail_error ? $mail_error : 'wp_mail() returned false without an error. The site most likely has no working mail transport.',
+				)
+			);
+		}
 
 		if ( $sent ) {
 			global $wpdb;

@@ -28,13 +28,13 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 
 /** Plugin version. Bump on release. */
-define( 'TTHM_AGENT_VERSION', '1.0.0' );
+define( 'TTHM_AGENT_VERSION', '1.3.0' );
 
 /**
  * Database schema version. Bump only when the table structure changes so the
  * upgrade routine in the activator knows to re-run dbDelta().
  */
-define( 'TTHM_AGENT_DB_VERSION', '1.0.0' );
+define( 'TTHM_AGENT_DB_VERSION', '1.2.0' );
 
 /** Absolute path to this plugin file. */
 define( 'TTHM_AGENT_FILE', __FILE__ );

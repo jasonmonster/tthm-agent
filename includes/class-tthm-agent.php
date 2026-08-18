@@ -57,6 +57,7 @@ final class TTHM_Agent {
 	private function load_dependencies() {
 		$includes = TTHM_AGENT_DIR . 'includes/';
 
+		require_once $includes . 'class-log.php';
 		require_once $includes . 'class-settings.php';
 		require_once $includes . 'class-activator.php';
 		require_once $includes . 'class-crypto.php';
@@ -64,6 +65,7 @@ final class TTHM_Agent {
 		require_once $includes . 'class-prompt-builder.php';
 		require_once $includes . 'class-anthropic-client.php';
 		require_once $includes . 'class-rate-limiter.php';
+		require_once $includes . 'class-budget.php';
 		require_once $includes . 'class-conversation.php';
 		require_once $includes . 'class-lead.php';
 		require_once $includes . 'class-rest-api.php';
@@ -105,6 +107,8 @@ final class TTHM_Agent {
 			add_action( 'admin_menu', array( $this->admin, 'register_menu' ) );
 			add_action( 'admin_init', array( $this->admin, 'register_settings' ) );
 			add_action( 'admin_enqueue_scripts', array( $this->admin, 'enqueue_assets' ) );
+			add_action( 'admin_notices', array( $this->admin, 'key_notice' ) );
+			add_action( 'admin_notices', array( $this->admin, 'budget_notice' ) );
 			add_filter(
 				'plugin_action_links_' . TTHM_AGENT_BASENAME,
 				array( $this->admin, 'action_links' )

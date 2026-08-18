@@ -16,6 +16,7 @@
 
 	var STORE_TOKEN = 'tthm_agent_session';
 	var STORE_LOG = 'tthm_agent_log';
+	var STORE_NONCE = 'tthm_agent_nonce';
 
 	var root = document.getElementById( 'tthm-agent-root' );
 	if ( ! root ) {
@@ -26,6 +27,9 @@
 		open: false,
 		sending: false,
 		token: '',
+		// The nonce printed into the page is only good until the page's cached
+		// HTML outlives it. Prefer one the server minted for this session.
+		nonce: '',
 		started: false
 	};
 
@@ -45,6 +49,11 @@
 	function storeSet( key, val ) {
 		try {
 			window.sessionStorage.setItem( key, val );
+		} catch ( e ) {}
+	}
+	function storeRemove( key ) {
+		try {
+			window.sessionStorage.removeItem( key );
 		} catch ( e ) {}
 	}
 
@@ -74,6 +83,23 @@
 	function svgClose() {
 		return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.3 5.71 12 12l6.3 6.29-1.42 1.42L10.59 13.4 4.29 19.7 2.88 18.3 9.17 12 2.88 5.71 4.29 4.29l6.3 6.3 6.29-6.3z"/></svg>';
 	}
+	function svgRestart() {
+		return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V1.5L7.5 6 12 10.5V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>';
+	}
+
+	/**
+	 * Read a localized string, falling back to English.
+	 *
+	 * Keeps the widget working if a browser has cached localize data from a
+	 * build that predates a newly added string.
+	 *
+	 * @param {string} key      Key in cfg.strings.
+	 * @param {string} fallback Default copy.
+	 * @return {string}
+	 */
+	function str( key, fallback ) {
+		return ( cfg.strings && cfg.strings[ key ] ) ? cfg.strings[ key ] : fallback;
+	}
 
 	function build() {
 		if ( cfg.accent ) {
@@ -102,14 +128,31 @@
 		header.className = 'tthm-agent-header';
 		var h2 = document.createElement( 'h2' );
 		h2.textContent = cfg.title || 'Chat';
+
+		var actions = document.createElement( 'div' );
+		actions.className = 'tthm-agent-header-actions';
+
+		// Restart. Hidden until there is a conversation worth discarding.
+		els.restart = document.createElement( 'button' );
+		els.restart.type = 'button';
+		els.restart.className = 'tthm-agent-iconbtn tthm-agent-restart';
+		els.restart.setAttribute( 'aria-label', str( 'restart', 'Start a new chat' ) );
+		els.restart.setAttribute( 'title', str( 'restart', 'Start a new chat' ) );
+		els.restart.innerHTML = svgRestart();
+		els.restart.hidden = true;
+		els.restart.addEventListener( 'click', askRestart );
+
 		var closeBtn = document.createElement( 'button' );
 		closeBtn.type = 'button';
-		closeBtn.className = 'tthm-agent-close';
+		closeBtn.className = 'tthm-agent-iconbtn tthm-agent-close';
 		closeBtn.setAttribute( 'aria-label', cfg.strings.close );
 		closeBtn.innerHTML = svgClose();
 		closeBtn.addEventListener( 'click', close );
+
+		actions.appendChild( els.restart );
+		actions.appendChild( closeBtn );
 		header.appendChild( h2 );
-		header.appendChild( closeBtn );
+		header.appendChild( actions );
 
 		// Messages.
 		els.messages = document.createElement( 'div' );
@@ -117,6 +160,36 @@
 		els.messages.setAttribute( 'role', 'log' );
 		els.messages.setAttribute( 'aria-live', 'polite' );
 		els.messages.setAttribute( 'aria-atomic', 'false' );
+
+		// Restart confirmation. Inline rather than a browser confirm() dialog,
+		// which would block the page and read badly on mobile.
+		els.confirm = document.createElement( 'div' );
+		els.confirm.className = 'tthm-agent-confirm';
+		els.confirm.hidden = true;
+
+		var confirmText = document.createElement( 'p' );
+		confirmText.className = 'tthm-agent-confirm-text';
+		confirmText.textContent = str( 'restartConfirm', 'Start a new chat? This clears the conversation above.' );
+
+		var confirmActions = document.createElement( 'div' );
+		confirmActions.className = 'tthm-agent-confirm-actions';
+
+		els.confirmCancel = document.createElement( 'button' );
+		els.confirmCancel.type = 'button';
+		els.confirmCancel.className = 'tthm-agent-btn tthm-agent-btn-ghost';
+		els.confirmCancel.textContent = str( 'cancel', 'Cancel' );
+		els.confirmCancel.addEventListener( 'click', hideRestartConfirm );
+
+		els.confirmGo = document.createElement( 'button' );
+		els.confirmGo.type = 'button';
+		els.confirmGo.className = 'tthm-agent-btn tthm-agent-btn-solid';
+		els.confirmGo.textContent = str( 'restartGo', 'Start new chat' );
+		els.confirmGo.addEventListener( 'click', doRestart );
+
+		confirmActions.appendChild( els.confirmCancel );
+		confirmActions.appendChild( els.confirmGo );
+		els.confirm.appendChild( confirmText );
+		els.confirm.appendChild( confirmActions );
 
 		// Composer.
 		var composer = document.createElement( 'form' );
@@ -145,17 +218,23 @@
 
 		els.panel.appendChild( header );
 		els.panel.appendChild( els.messages );
+		els.panel.appendChild( els.confirm );
 		els.panel.appendChild( composer );
 		els.panel.appendChild( foot );
 
 		root.appendChild( els.panel );
 		root.appendChild( els.launcher );
 
-		// Global escape handling.
+		// Global escape handling. Escape backs out of the restart prompt first.
 		document.addEventListener( 'keydown', function ( e ) {
-			if ( 'Escape' === e.key && state.open ) {
-				close();
+			if ( 'Escape' !== e.key || ! state.open ) {
+				return;
 			}
+			if ( els.confirm && ! els.confirm.hidden ) {
+				hideRestartConfirm();
+				return;
+			}
+			close();
 		} );
 
 		// Basic focus trap inside the panel.
@@ -177,6 +256,25 @@
 			var log = loadLog();
 			log.push( { role: role, text: text } );
 			saveLog( log );
+		}
+
+		syncRestart();
+	}
+
+	/**
+	 * Show the restart control only once the visitor has actually said something.
+	 * A greeting on its own is not a conversation worth offering to discard.
+	 */
+	function syncRestart() {
+		if ( ! els.restart ) {
+			return;
+		}
+		var hasTurn = loadLog().some( function ( m ) {
+			return 'user' === m.role;
+		} );
+		els.restart.hidden = ! hasTurn;
+		if ( ! hasTurn ) {
+			hideRestartConfirm();
 		}
 	}
 
@@ -226,6 +324,9 @@
 	function close() {
 		state.open = false;
 		els.panel.hidden = true;
+		if ( els.confirm ) {
+			els.confirm.hidden = true;
+		}
 		els.launcher.setAttribute( 'aria-expanded', 'false' );
 		els.launcher.focus();
 	}
@@ -240,27 +341,160 @@
 			addMessage( 'bot', cfg.greeting, true );
 		}
 		state.token = storeGet( STORE_TOKEN ) || '';
+		state.nonce = storeGet( STORE_NONCE ) || '';
+		syncRestart();
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Restart                                                            */
+	/* ------------------------------------------------------------------ */
+
+	function askRestart() {
+		if ( state.sending ) {
+			return;
+		}
+		els.confirm.hidden = false;
+		els.confirmGo.focus();
+	}
+
+	function hideRestartConfirm() {
+		if ( ! els.confirm || els.confirm.hidden ) {
+			return;
+		}
+		els.confirm.hidden = true;
+		els.input.focus();
+	}
+
+	/**
+	 * Drop the stored transcript and session token and start over.
+	 *
+	 * No page reload and no /session call here: the next message lazily creates
+	 * the conversation, so abandoning a restart costs nothing server-side and
+	 * does not spend one of the per-IP daily conversations.
+	 */
+	function doRestart() {
+		storeRemove( STORE_TOKEN );
+		storeRemove( STORE_LOG );
+		storeRemove( STORE_NONCE );
+
+		state.token = '';
+		state.nonce = '';
+		state.sending = false;
+
+		hideTyping();
+		els.confirm.hidden = true;
+		els.send.disabled = false;
+		els.input.value = '';
+		autoGrow();
+
+		while ( els.messages.firstChild ) {
+			els.messages.removeChild( els.messages.firstChild );
+		}
+
+		if ( cfg.greeting ) {
+			addMessage( 'bot', cfg.greeting, true );
+		}
+
+		syncRestart();
+		els.input.focus();
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Transport                                                          */
+	/* ------------------------------------------------------------------ */
+
+	/**
+	 * Report a failure to the console.
+	 *
+	 * Without this every failure looks identical in the UI: a nonce rejection, a
+	 * rate limit, and a dead API all render the same sentence. The status and
+	 * payload are what tell them apart.
+	 *
+	 * @param {string} what Short label.
+	 * @param {*}      detail Anything worth seeing.
+	 */
+	function report( what, detail ) {
+		if ( window.console && window.console.error ) {
+			window.console.error( '[TTHM Agent] ' + what, detail );
+		}
+	}
+
+	/**
+	 * POST JSON and resolve with both the status and the parsed body.
+	 *
+	 * fetch().then( r => r.json() ) throws away the status, which is the single
+	 * most useful thing when the server rejects a request.
+	 *
+	 * @param {string} path    Route path, e.g. '/chat'.
+	 * @param {Object} payload Request body.
+	 * @return {Promise<{status:number,body:Object}>}
+	 */
+	function currentNonce() {
+		return state.nonce || cfg.nonce || '';
+	}
+
+	function setNonce( value ) {
+		if ( ! value ) {
+			return;
+		}
+		state.nonce = value;
+		storeSet( STORE_NONCE, value );
+	}
+
+	function postJSON( path, payload ) {
+		return fetch( cfg.restBase + path, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-WP-Nonce': currentNonce()
+			},
+			body: JSON.stringify( payload || {} )
+		} ).then( function ( r ) {
+			return r.json().catch( function () {
+				return {};
+			} ).then( function ( body ) {
+				return { status: r.status, body: body || {} };
+			} );
+		} );
+	}
+
+	/**
+	 * Fetch a fresh nonce without disturbing the conversation.
+	 *
+	 * @return {Promise}
+	 */
+	function refreshNonce() {
+		return fetch( cfg.restBase + '/nonce', {
+			method: 'GET',
+			headers: { 'Content-Type': 'application/json' }
+		} ).then( function ( r ) {
+			return r.json().catch( function () {
+				return {};
+			} );
+		} ).then( function ( body ) {
+			setNonce( body && body.nonce );
+		} ).catch( function ( err ) {
+			report( 'could not refresh the nonce', err );
+		} );
 	}
 
 	function ensureSession() {
 		if ( state.token ) {
 			return Promise.resolve( state.token );
 		}
-		return fetch( cfg.restBase + '/session', {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				'X-WP-Nonce': cfg.nonce
-			},
-			body: '{}'
-		} ).then( function ( r ) {
-			return r.json();
-		} ).then( function ( res ) {
-			if ( res && res.session_token ) {
-				state.token = res.session_token;
+		return postJSON( '/session', {} ).then( function ( res ) {
+			if ( res.body.session_token ) {
+				state.token = res.body.session_token;
 				storeSet( STORE_TOKEN, state.token );
+				setNonce( res.body.nonce );
+				return state.token;
 			}
-			return state.token;
+			report( 'could not start a session', res );
+			var err = new Error( 'no-session' );
+			// Carried through to the bubble so the visitor sees the real reason
+			// (rate limited, nonce rejected) rather than a generic apology.
+			err.tthmMessage = res.body.message || '';
+			throw err;
 		} );
 	}
 
@@ -285,6 +519,10 @@
 			return;
 		}
 
+		if ( els.confirm ) {
+			els.confirm.hidden = true;
+		}
+
 		addMessage( 'user', text, true );
 		els.input.value = '';
 		autoGrow();
@@ -293,26 +531,43 @@
 		showTyping();
 
 		ensureSession().then( function ( token ) {
-			if ( ! token ) {
-				throw new Error( 'no-session' );
+			return postJSON( '/chat', { session_token: token, message: text } );
+		} ).then( function ( res ) {
+			// A rejected nonce almost always means this page came from a cache
+			// and its nonce aged out inside the stored HTML. Take a fresh one and
+			// send again, keeping the conversation rather than starting over.
+			if ( 'tthm_bad_nonce' !== res.body.code ) {
+				return res;
 			}
-			return fetch( cfg.restBase + '/chat', {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					'X-WP-Nonce': cfg.nonce
-				},
-				body: JSON.stringify( { session_token: token, message: text } )
+			report( 'nonce rejected, refreshing it', res );
+			return refreshNonce().then( function () {
+				return postJSON( '/chat', { session_token: state.token, message: text } );
 			} );
-		} ).then( function ( r ) {
-			return r.json();
+		} ).then( function ( res ) {
+			// The conversation row this token pointed at is gone (purged table,
+			// stale tab). Drop the token, take a fresh one, and send once more
+			// so the visitor never has to know it happened.
+			if ( 'tthm_no_session' !== res.body.code ) {
+				return res;
+			}
+			report( 'session no longer valid, retrying with a new one', res );
+			storeRemove( STORE_TOKEN );
+			state.token = '';
+			return ensureSession().then( function ( token ) {
+				return postJSON( '/chat', { session_token: token, message: text } );
+			} );
 		} ).then( function ( res ) {
 			hideTyping();
-			var reply = ( res && res.reply ) ? res.reply : cfg.strings.error;
-			addMessage( 'bot', reply, true );
-		} ).catch( function () {
+			if ( res.body.reply ) {
+				addMessage( 'bot', res.body.reply, true );
+				return;
+			}
+			report( 'chat request failed', res );
+			addMessage( 'bot', res.body.message || cfg.strings.error, true );
+		} ).catch( function ( err ) {
 			hideTyping();
-			addMessage( 'bot', cfg.strings.error, true );
+			report( 'chat request threw', err );
+			addMessage( 'bot', ( err && err.tthmMessage ) || cfg.strings.error, true );
 		} ).finally( function () {
 			state.sending = false;
 			els.send.disabled = false;
@@ -324,7 +579,13 @@
 		if ( 'Tab' !== e.key ) {
 			return;
 		}
-		var focusable = els.panel.querySelectorAll( 'button, textarea, [href], input, select, [tabindex]:not([tabindex="-1"])' );
+		// Hidden controls (restart, the confirm row) must not anchor the trap.
+		var focusable = Array.prototype.filter.call(
+			els.panel.querySelectorAll( 'button, textarea, [href], input, select, [tabindex]:not([tabindex="-1"])' ),
+			function ( el ) {
+				return ! el.disabled && el.getClientRects().length > 0;
+			}
+		);
 		if ( ! focusable.length ) {
 			return;
 		}

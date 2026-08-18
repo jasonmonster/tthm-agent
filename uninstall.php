@@ -38,6 +38,10 @@ $options = array(
 	'tthm_agent_internal_persona',
 	'tthm_agent_db_version',
 	'tthm_agent_kb_seeded',
+	'tthm_agent_log',
+	'tthm_agent_budget_alerted',
+	'tthm_agent_api_key_set_at',
+	'tthm_agent_api_key_rejected',
 );
 foreach ( $options as $option ) {
 	delete_option( $option );

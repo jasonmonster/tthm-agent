@@ -83,6 +83,13 @@
 	color: #fff;
 	line-height: 1.2;
 }
+.tthm-agent-header-actions {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+}
+
+.tthm-agent-iconbtn,
 .tthm-agent-close {
 	background: transparent;
 	border: 0;
@@ -92,9 +99,64 @@
 	border-radius: 6px;
 	line-height: 0;
 }
+.tthm-agent-iconbtn:hover,
 .tthm-agent-close:hover { background: rgba( 255, 255, 255, 0.18 ); }
+.tthm-agent-iconbtn:focus-visible,
 .tthm-agent-close:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.tthm-agent-iconbtn svg,
 .tthm-agent-close svg { width: 20px; height: 20px; fill: currentColor; }
+
+/* [hidden] is only a UA rule, so an author display rule would otherwise win. */
+.tthm-agent-iconbtn[hidden] { display: none; }
+
+.tthm-agent-restart svg { width: 18px; height: 18px; }
+
+/* Restart confirmation */
+.tthm-agent-confirm {
+	flex: 0 0 auto;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 10px 12px;
+	background: #fff8e5;
+	border-top: 1px solid #f0dfae;
+}
+.tthm-agent-confirm[hidden] { display: none; }
+.tthm-agent-confirm-text {
+	margin: 0;
+	flex: 1 1 150px;
+	font-size: 13px;
+	line-height: 1.35;
+	color: #5c4813;
+}
+.tthm-agent-confirm-actions {
+	display: flex;
+	gap: 6px;
+	flex: 0 0 auto;
+}
+.tthm-agent-btn {
+	border-radius: 8px;
+	padding: 6px 12px;
+	font: inherit;
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.tthm-agent-btn-ghost {
+	background: transparent;
+	border: 1px solid #cbb87e;
+	color: #5c4813;
+}
+.tthm-agent-btn-ghost:hover { background: rgba( 0, 0, 0, 0.05 ); }
+.tthm-agent-btn-solid {
+	background: var(--tthm-accent);
+	border: 1px solid var(--tthm-accent);
+	color: #fff;
+}
+.tthm-agent-btn-solid:hover { filter: brightness( 1.08 ); }
+.tthm-agent-btn:focus-visible { outline: 3px solid var(--tthm-accent); outline-offset: 2px; }
 
 /* Messages */
 .tthm-agent-messages {

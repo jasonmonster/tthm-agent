@@ -19,6 +19,7 @@ class TTHM_Agent_Admin {
 	const PAGE_CONVOS    = 'tthm-agent-conversations';
 	const PAGE_PROMPTS   = 'tthm-agent-prompts';
 	const PAGE_SETTINGS  = 'tthm-agent-settings';
+	const PAGE_USAGE     = 'tthm-agent-usage';
 
 	/**
 	 * Register top-level menu + submenus.
@@ -75,6 +76,15 @@ class TTHM_Agent_Admin {
 
 		add_submenu_page(
 			self::MENU_SLUG,
+			__( 'Usage & Cost', 'tthm-agent' ),
+			__( 'Usage & Cost', 'tthm-agent' ),
+			$admin_cap,
+			self::PAGE_USAGE,
+			array( $this, 'render_usage' )
+		);
+
+		add_submenu_page(
+			self::MENU_SLUG,
 			__( 'Settings', 'tthm-agent' ),
 			__( 'Settings', 'tthm-agent' ),
 			$admin_cap,
@@ -105,6 +115,21 @@ class TTHM_Agent_Admin {
 		add_action( 'admin_post_tthm_agent_save_prompts', array( $this, 'handle_save_prompts' ) );
 		add_action( 'admin_post_tthm_agent_export_leads', array( $this, 'handle_export_leads' ) );
 		add_action( 'admin_post_tthm_agent_update_lead', array( $this, 'handle_update_lead' ) );
+		add_action( 'admin_post_tthm_agent_clear_log', array( $this, 'handle_clear_log' ) );
+	}
+
+	/**
+	 * Empty the diagnostic log.
+	 */
+	public function handle_clear_log() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to do that.', 'tthm-agent' ) );
+		}
+		check_admin_referer( 'tthm_agent_clear_log' );
+
+		TTHM_Agent_Log::clear();
+
+		$this->redirect_with_notice( self::PAGE_SETTINGS, 'log_cleared' );
 	}
 
 	/**
@@ -203,6 +228,28 @@ class TTHM_Agent_Admin {
 		$out['widget_title']    = isset( $in['widget_title'] ) ? sanitize_text_field( $in['widget_title'] ) : '';
 		$out['widget_greeting'] = isset( $in['widget_greeting'] ) ? sanitize_textarea_field( $in['widget_greeting'] ) : '';
 		$out['internal_min_cap'] = isset( $in['internal_min_cap'] ) ? sanitize_key( $in['internal_min_cap'] ) : 'edit_posts';
+
+		// Page directory. Kept as raw text so a bad line is visible and fixable
+		// rather than silently dropped on save; parsing filters it at read time.
+		$out['page_directory'] = isset( $in['page_directory'] )
+			? sanitize_textarea_field( $in['page_directory'] )
+			: TTHM_Agent_Settings::default_page_directory();
+
+		$out['nudge_enabled'] = ! empty( $in['nudge_enabled'] ) ? 1 : 0;
+		$out['nudge_turns']   = isset( $in['nudge_turns'] ) ? max( 1, min( 50, absint( $in['nudge_turns'] ) ) ) : 5;
+
+		foreach ( array( 'rate_input', 'rate_output', 'rate_cache_write', 'rate_cache_read' ) as $rate ) {
+			$out[ $rate ] = isset( $in[ $rate ] ) ? max( 0, (float) $in[ $rate ] ) : TTHM_Agent_Settings::defaults()[ $rate ];
+		}
+
+		$out['budget_monthly'] = isset( $in['budget_monthly'] ) ? max( 0, (float) $in['budget_monthly'] ) : 0;
+		$out['budget_daily']   = isset( $in['budget_daily'] ) ? max( 0, (float) $in['budget_daily'] ) : 0;
+		$out['budget_alerts']  = isset( $in['budget_alerts'] ) ? sanitize_text_field( $in['budget_alerts'] ) : '50, 80, 100';
+		$out['budget_email']   = isset( $in['budget_email'] ) ? sanitize_textarea_field( $in['budget_email'] ) : get_option( 'admin_email' );
+
+		// 0 means the key never expires. Capped at two years so a typo cannot
+		// quietly disable the warning for a decade.
+		$out['key_lifetime_days'] = isset( $in['key_lifetime_days'] ) ? max( 0, min( 730, absint( $in['key_lifetime_days'] ) ) ) : 30;
 
 		// Page allowlist/denylist: comma/space separated post IDs.
 		$pages = array();
@@ -358,6 +405,143 @@ class TTHM_Agent_Admin {
 	}
 
 	/**
+	 * Render the Usage & Cost page.
+	 */
+	public function render_usage() {
+		require TTHM_AGENT_DIR . 'admin/views/usage.php';
+	}
+
+	/**
+	 * Warn in wp-admin as the API key approaches, or passes, its expiry.
+	 *
+	 * The clock starts when a key is saved and resets whenever one is replaced,
+	 * so nobody has to remember a date. A rejection reported by the API outranks
+	 * the calendar: a key can be revoked early.
+	 */
+	public function key_notice() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		if ( ! TTHM_Agent_Crypto::has_api_key() ) {
+			return;
+		}
+
+		$settings = admin_url( 'admin.php?page=' . self::PAGE_SETTINGS );
+
+		if ( TTHM_Agent_Settings::key_rejected() ) {
+			printf(
+				'<div class="notice notice-error"><p><strong>%s</strong> %s <a href="%s">%s</a></p></div>',
+				esc_html__( 'The Anthropic API rejected TTHM Agent\'s key.', 'tthm-agent' ),
+				esc_html__( 'It has most likely expired or been revoked, and the agent cannot answer until it is replaced.', 'tthm-agent' ),
+				esc_url( $settings ),
+				esc_html__( 'Paste a new key', 'tthm-agent' )
+			);
+			return;
+		}
+
+		$remaining = TTHM_Agent_Settings::key_days_remaining();
+		if ( is_null( $remaining ) ) {
+			return;
+		}
+
+		if ( $remaining < 0 ) {
+			printf(
+				'<div class="notice notice-error"><p><strong>%s</strong> %s <a href="%s">%s</a></p></div>',
+				esc_html__( 'TTHM Agent\'s API key has passed its expiry date.', 'tthm-agent' ),
+				esc_html(
+					sprintf(
+						/* translators: %d: days. */
+						_n( 'It was due to expire %d day ago. If the agent has stopped answering, this is why.', 'It was due to expire %d days ago. If the agent has stopped answering, this is why.', abs( $remaining ), 'tthm-agent' ),
+						abs( $remaining )
+					)
+				),
+				esc_url( $settings ),
+				esc_html__( 'Paste a new key', 'tthm-agent' )
+			);
+			return;
+		}
+
+		if ( ! TTHM_Agent_Settings::key_expiring_soon() ) {
+			return;
+		}
+
+		printf(
+			'<div class="notice notice-warning is-dismissible"><p>%s <a href="%s">%s</a></p></div>',
+			esc_html(
+				sprintf(
+					/* translators: 1: days remaining, 2: date. */
+					_n( 'TTHM Agent\'s API key expires in %1$d day, on %2$s.', 'TTHM Agent\'s API key expires in %1$d days, on %2$s.', $remaining, 'tthm-agent' ),
+					$remaining,
+					date_i18n( get_option( 'date_format' ), TTHM_Agent_Settings::key_expires_at() )
+				)
+			),
+			esc_url( $settings ),
+			esc_html__( 'Rotate it in Settings', 'tthm-agent' )
+		);
+	}
+
+	/**
+	 * Warn in wp-admin once spend crosses a configured threshold.
+	 *
+	 * Shown on every admin screen rather than only the plugin's own pages: an
+	 * agent that has stopped answering is not something to discover by chance.
+	 */
+	public function budget_notice() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		$limit = TTHM_Agent_Settings::budget_monthly();
+		$daily = TTHM_Agent_Settings::budget_daily();
+		if ( $limit <= 0 && $daily <= 0 ) {
+			return;
+		}
+
+		$state = TTHM_Agent_Budget::state();
+		$link  = admin_url( 'admin.php?page=' . self::PAGE_USAGE );
+
+		if ( $state['over'] ) {
+			$which = TTHM_Agent_Budget::blocking_limit( $state );
+			printf(
+				'<div class="notice notice-error"><p><strong>%s</strong> %s <a href="%s">%s</a></p></div>',
+				esc_html__( 'TTHM Agent has stopped answering.', 'tthm-agent' ),
+				esc_html(
+					sprintf(
+						/* translators: 1: monthly or daily, 2: spend, 3: limit. */
+						__( 'The %1$s API budget is spent ($%2$s of $%3$s). The public widget is taking contact details only, and the internal Sales Tool is paused.', 'tthm-agent' ),
+						$which,
+						number_format( 'daily' === $which ? $state['day_cost'] : $state['month_cost'], 2 ),
+						number_format( 'daily' === $which ? $state['day_limit'] : $state['month_limit'], 2 )
+					)
+				),
+				esc_url( $link ),
+				esc_html__( 'Usage & Cost', 'tthm-agent' )
+			);
+			return;
+		}
+
+		$thresholds = TTHM_Agent_Settings::budget_alert_thresholds();
+		$warn_at    = ! empty( $thresholds ) ? min( $thresholds ) : 80;
+
+		if ( $limit > 0 && $state['month_pct'] >= $warn_at ) {
+			printf(
+				'<div class="notice notice-warning is-dismissible"><p>%s <a href="%s">%s</a></p></div>',
+				esc_html(
+					sprintf(
+						/* translators: 1: percentage, 2: spend, 3: budget. */
+						__( 'TTHM Agent has used %1$s%% of this month\'s API budget ($%2$s of $%3$s).', 'tthm-agent' ),
+						number_format( $state['month_pct'], 1 ),
+						number_format( $state['month_cost'], 2 ),
+						number_format( $state['month_limit'], 2 )
+					)
+				),
+				esc_url( $link ),
+				esc_html__( 'Usage & Cost', 'tthm-agent' )
+			);
+		}
+	}
+
+	/**
 	 * Print an admin notice for a known notice key.
 	 *
 	 * @param string $key Notice key from the query string.
@@ -365,6 +549,9 @@ class TTHM_Agent_Admin {
 	public static function print_notice( $key ) {
 		if ( 'saved' === $key ) {
 			echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__( 'Changes saved.', 'tthm-agent' ) . '</p></div>';
+		}
+		if ( 'log_cleared' === $key ) {
+			echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__( 'Diagnostic log cleared.', 'tthm-agent' ) . '</p></div>';
 		}
 	}
 }

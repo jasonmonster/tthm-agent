@@ -21,12 +21,9 @@ $notice           = isset( $_GET['notice'] ) ? sanitize_key( wp_unslash( $_GET['
 
 	<?php TTHM_Agent_Admin::print_notice( $notice ); ?>
 
-	<div class="notice notice-info">
-		<p>
-			<strong><?php esc_html_e( 'Placeholder framing.', 'tthm-agent' ); ?></strong>
-			<?php esc_html_e( 'These persona/behavior blocks ship with default placeholder text. Review and finalise them with Ian before go-live. Approved knowledge base entries are injected automatically below this framing; you do not paste KB content here.', 'tthm-agent' ); ?>
-		</p>
-	</div>
+	<p class="description" style="max-width:48em;">
+		<?php esc_html_e( 'Approved knowledge base entries, the page directory, and the qualification rules are appended automatically below this framing. Do not paste knowledge base content here.', 'tthm-agent' ); ?>
+	</p>
 
 	<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 		<input type="hidden" name="action" value="tthm_agent_save_prompts" />

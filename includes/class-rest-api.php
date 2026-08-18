@@ -36,6 +36,22 @@ class TTHM_Agent_REST_API {
 			)
 		);
 
+		// Issues a fresh REST nonce. Deliberately unauthenticated: a wp_rest nonce
+		// for a logged-out visitor is derived from the site salts, user id 0, and
+		// the current tick, and WordPress already prints one into the HTML of
+		// every public page. Serving it here reveals nothing that view-source
+		// does not, and it lets a visitor on a cached page recover from a nonce
+		// that expired inside that cached HTML.
+		register_rest_route(
+			$ns,
+			'/nonce',
+			array(
+				'methods'             => WP_REST_Server::READABLE,
+				'callback'            => array( $this, 'handle_nonce' ),
+				'permission_callback' => '__return_true',
+			)
+		);
+
 		register_rest_route(
 			$ns,
 			'/chat',
@@ -139,18 +155,37 @@ class TTHM_Agent_REST_API {
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_session( $request ) {
-		if ( ! $this->verify_nonce( $request ) ) {
-			return new WP_Error( 'tthm_bad_nonce', __( 'Invalid session token request.', 'tthm-agent' ), array( 'status' => 403 ) );
-		}
-
+		/*
+		 * No nonce check here, on purpose.
+		 *
+		 * The nonce used to be printed into the page by wp_localize_script. On a
+		 * site with full-page caching that nonce is baked into the cached HTML
+		 * served to anonymous visitors, and WordPress nonces expire in 12 to 24
+		 * hours, so every anonymous visitor eventually got a 403 while any
+		 * logged-in tester saw it work perfectly, because they bypass the cache.
+		 *
+		 * Starting a session is unauthenticated and unprivileged, so a CSRF token
+		 * buys almost nothing: the rate limiters below are what actually protect
+		 * this route. /chat still verifies a nonce, and this response hands back a
+		 * freshly minted one for it.
+		 */
 		$ip      = TTHM_Agent_Rate_Limiter::client_ip();
 		$ip_hash = TTHM_Agent_Rate_Limiter::hash_ip( $ip );
 
 		// Cap conversations per IP per day.
 		if ( ! TTHM_Agent_Rate_Limiter::hit( 'ip_convos_1d', $ip_hash ) ) {
+			TTHM_Agent_Log::add(
+				'session_rejected',
+				array(
+					'reason' => 'rate_limited_conversations_per_day',
+					'count'  => TTHM_Agent_Rate_Limiter::count( 'ip_convos_1d', $ip_hash ),
+				),
+				'warning'
+			);
 			return new WP_REST_Response(
 				array(
 					'error'   => 'rate_limited',
+					'code'    => 'tthm_rate_limited',
 					'message' => __( 'Too many conversations from this network today. Please reach us at 303.813.0800.', 'tthm-agent' ),
 				),
 				429
@@ -161,6 +196,14 @@ class TTHM_Agent_REST_API {
 		$id    = TTHM_Agent_Conversation::create( 'public', $token, $ip_hash, null );
 
 		if ( ! $id ) {
+			global $wpdb;
+			TTHM_Agent_Log::add(
+				'session_rejected',
+				array(
+					'reason' => 'conversation_insert_failed',
+					'db'     => isset( $wpdb->last_error ) ? $wpdb->last_error : '',
+				)
+			);
 			return new WP_Error( 'tthm_session_failed', __( 'Could not start a session.', 'tthm-agent' ), array( 'status' => 500 ) );
 		}
 
@@ -168,6 +211,9 @@ class TTHM_Agent_REST_API {
 			array(
 				'session_token' => $token,
 				'greeting'      => TTHM_Agent_Settings::get( 'widget_greeting' ),
+				// Minted now, so it is valid for its full lifetime from this
+				// point rather than from whenever the page HTML was cached.
+				'nonce'         => wp_create_nonce( 'wp_rest' ),
 			),
 			200
 		);
@@ -181,6 +227,14 @@ class TTHM_Agent_REST_API {
 	 */
 	public function handle_chat( $request ) {
 		if ( ! $this->verify_nonce( $request ) ) {
+			TTHM_Agent_Log::add(
+				'chat_rejected',
+				array(
+					'reason'    => 'bad_nonce',
+					'logged_in' => is_user_logged_in(),
+					'has_nonce' => (bool) $request->get_header( 'X-WP-Nonce' ),
+				)
+			);
 			return new WP_Error( 'tthm_bad_nonce', __( 'Session expired. Please refresh the page.', 'tthm-agent' ), array( 'status' => 403 ) );
 		}
 
@@ -188,6 +242,14 @@ class TTHM_Agent_REST_API {
 		$message = trim( (string) $request->get_param( 'message' ) );
 
 		if ( '' === $token || '' === $message ) {
+			TTHM_Agent_Log::add(
+				'chat_rejected',
+				array(
+					'reason'      => 'missing_field',
+					'has_token'   => '' !== $token,
+					'has_message' => '' !== $message,
+				)
+			);
 			return new WP_Error( 'tthm_bad_request', __( 'Missing message.', 'tthm-agent' ), array( 'status' => 400 ) );
 		}
 		if ( mb_strlen( $message ) > self::MAX_MESSAGE_LEN ) {
@@ -197,6 +259,16 @@ class TTHM_Agent_REST_API {
 
 		$conversation = TTHM_Agent_Conversation::get_by_token( $token );
 		if ( ! $conversation || 'public' !== $conversation->interface ) {
+			// The widget clears its stored token and retries once on this code,
+			// which covers a purged conversations table and a stale browser tab.
+			TTHM_Agent_Log::add(
+				'chat_rejected',
+				array(
+					'reason'    => $conversation ? 'wrong_interface' : 'unknown_token',
+					'interface' => $conversation ? $conversation->interface : '',
+				),
+				'warning'
+			);
 			return new WP_Error( 'tthm_no_session', __( 'Your session has expired. Please refresh the page.', 'tthm-agent' ), array( 'status' => 400 ) );
 		}
 
@@ -236,6 +308,12 @@ class TTHM_Agent_REST_API {
 			);
 		}
 
+		// Over budget: no API call at all. Fall back to taking contact details so
+		// an interested visitor still reaches the team.
+		if ( TTHM_Agent_Budget::is_blocked( 'public' ) ) {
+			return $this->handle_chat_over_budget( $conversation, $message );
+		}
+
 		// Build the API call: prior history + this new user turn (in memory).
 		$history   = TTHM_Agent_Conversation::get_messages( $conversation->id );
 		$history[] = array(
@@ -243,13 +321,40 @@ class TTHM_Agent_REST_API {
 			'content' => $message,
 		);
 
+		// Engagement nudge. The plugin owns the counter, not the model, and the
+		// claim is atomic, so this fires exactly once per conversation.
+		$nudge = false;
+		if ( TTHM_Agent_Settings::nudge_enabled() && empty( $conversation->qualified ) ) {
+			if ( TTHM_Agent_Conversation::count_pairs( $conversation->id ) >= TTHM_Agent_Settings::nudge_turns() ) {
+				$nudge = TTHM_Agent_Conversation::claim_nudge( $conversation->id );
+			}
+		}
+
 		$builder = new TTHM_Agent_Prompt_Builder();
-		$system  = $builder->build( 'public' );
+		$system  = $builder->build( 'public', array( 'nudge' => $nudge ) );
 
 		$client = new TTHM_Agent_Anthropic_Client();
 		$result = $client->send( $system, $history );
 
 		if ( empty( $result['ok'] ) ) {
+			// The client has already logged the cause; this records which
+			// interface hit it and how much context was in play.
+			TTHM_Agent_Log::add(
+				'chat_api_failed',
+				array(
+					'interface'     => 'public',
+					'error'         => isset( $result['error'] ) ? $result['error'] : 'unknown',
+					'status'        => isset( $result['code'] ) ? $result['code'] : '',
+					'turns'         => count( $history ),
+					'system_length' => strlen( $system ),
+				)
+			);
+			// The turn never happened, so give the nudge back rather than burning
+			// the one chance on a failed request.
+			if ( $nudge ) {
+				TTHM_Agent_Conversation::release_nudge( $conversation->id );
+			}
+
 			// Nothing persisted; the visitor can retry with a clean history.
 			return new WP_REST_Response(
 				array(
@@ -271,7 +376,9 @@ class TTHM_Agent_REST_API {
 			'assistant',
 			$visible,
 			isset( $result['input_tokens'] ) ? $result['input_tokens'] : null,
-			isset( $result['output_tokens'] ) ? $result['output_tokens'] : null
+			isset( $result['output_tokens'] ) ? $result['output_tokens'] : null,
+			isset( $result['cache_write'] ) ? $result['cache_write'] : null,
+			isset( $result['cache_read'] ) ? $result['cache_read'] : null
 		);
 
 		$qualified = false;
@@ -279,15 +386,99 @@ class TTHM_Agent_REST_API {
 			// Re-fetch the row so lead_id and counters are current. Recording is
 			// idempotent per conversation: the first marker creates the lead and
 			// notifies, later ones only top up missing contact details.
-			$fresh     = TTHM_Agent_Conversation::get( $conversation->id );
-			$lead_id   = TTHM_Agent_Lead::record_from_conversation( $fresh, $parsed['data'] );
+			$fresh = TTHM_Agent_Conversation::get( $conversation->id );
+			$data  = $parsed['data'];
+
+			// A lead that came out of the nudge is tagged so sales can tell a
+			// deeply engaged visitor from one who made an explicit ask.
+			if ( is_array( $data ) && ! empty( $fresh->nudged ) && isset( $data['trigger'] ) && 'contact_provided' === $data['trigger'] ) {
+				$data['trigger'] = 'engaged_session';
+			}
+
+			$lead_id   = TTHM_Agent_Lead::record_from_conversation( $fresh, $data );
 			$qualified = (bool) $lead_id;
 		}
+
+		// Spend now includes this call, so check thresholds after persisting.
+		TTHM_Agent_Budget::maybe_alert();
 
 		return new WP_REST_Response(
 			array(
 				'reply'     => $visible,
 				'qualified' => $qualified,
+			),
+			200
+		);
+	}
+
+	/**
+	 * GET /nonce — hand out a fresh REST nonce.
+	 *
+	 * Rate limited per IP so it cannot be used as a cheap way to make the server
+	 * do work in a loop. See the note on the route registration for why serving
+	 * this publicly is not a disclosure.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @return WP_REST_Response
+	 */
+	public function handle_nonce( $request ) {
+		$ip_hash = TTHM_Agent_Rate_Limiter::hash_ip( TTHM_Agent_Rate_Limiter::client_ip() );
+
+		if ( ! TTHM_Agent_Rate_Limiter::hit( 'ip_1h', $ip_hash ) ) {
+			return new WP_REST_Response( array( 'error' => 'rate_limited' ), 429 );
+		}
+
+		return new WP_REST_Response( array( 'nonce' => wp_create_nonce( 'wp_rest' ) ), 200 );
+	}
+
+	/**
+	 * Public chat while the budget is spent.
+	 *
+	 * No API call happens here, so this path costs nothing no matter how much
+	 * traffic hits it. The visitor is told plainly and offered the phone number,
+	 * and anything that looks like contact details is captured as a lead, which
+	 * is the part worth keeping when the agent itself is switched off.
+	 *
+	 * @param object $conversation Conversation row.
+	 * @param string $message      The visitor's message.
+	 * @return WP_REST_Response
+	 */
+	private function handle_chat_over_budget( $conversation, $message ) {
+		TTHM_Agent_Conversation::add_message( $conversation->id, 'user', $message );
+
+		$contact  = TTHM_Agent_Lead::extract_contact( $message );
+		$captured = false;
+
+		if ( '' !== $contact['email'] || '' !== $contact['phone'] ) {
+			$fresh = TTHM_Agent_Conversation::get( $conversation->id );
+
+			$lead_id = TTHM_Agent_Lead::record_from_conversation(
+				$fresh,
+				array_merge( $contact, array( 'trigger' => 'budget_fallback' ) ),
+				// Summarizing would mean an API call, the one thing this path exists
+				// to avoid. The transcript still goes out with the notification.
+				array(
+					'summarize' => false,
+					'summary'   => __( 'Captured while the agent was over its API budget, so there is no generated summary. The full transcript is below.', 'tthm-agent' ),
+				)
+			);
+
+			$captured = (bool) $lead_id;
+		}
+
+		if ( $captured ) {
+			$reply = __( 'Thanks, I have passed that along and someone from the TTHM team will be in touch. If you would rather not wait, the office number is 303.813.0800.', 'tthm-agent' );
+		} else {
+			$reply = __( 'I am not able to answer questions at the moment, and I am sorry about that. The TTHM team can help you directly on 303.813.0800. If you would like them to reach out instead, leave your name, email, and organization here and I will pass it on.', 'tthm-agent' );
+		}
+
+		TTHM_Agent_Conversation::add_message( $conversation->id, 'assistant', $reply );
+
+		return new WP_REST_Response(
+			array(
+				'reply'       => $reply,
+				'qualified'   => $captured,
+				'over_budget' => true,
 			),
 			200
 		);
@@ -318,6 +509,25 @@ class TTHM_Agent_REST_API {
 		$message = sanitize_textarea_field( $message );
 
 		$user_id = get_current_user_id();
+
+		// The ceiling is hard, so the internal desk stops too. Reps get a plain
+		// explanation rather than a generic failure.
+		if ( TTHM_Agent_Budget::is_blocked( 'internal' ) ) {
+			$state = TTHM_Agent_Budget::state();
+			return new WP_REST_Response(
+				array(
+					'reply' => sprintf(
+						/* translators: 1: which limit, 2: spend, 3: limit. */
+						__( 'The TTHM Agent %1$s API budget is spent ($%2$s of $%3$s), so I can\'t answer right now. An administrator can raise the limit under TTHM Agent > Usage & Cost, and it resets automatically at the start of the next period.', 'tthm-agent' ),
+						TTHM_Agent_Budget::blocking_limit( $state ),
+						number_format( 'daily' === TTHM_Agent_Budget::blocking_limit( $state ) ? $state['day_cost'] : $state['month_cost'], 2 ),
+						number_format( 'daily' === TTHM_Agent_Budget::blocking_limit( $state ) ? $state['day_limit'] : $state['month_limit'], 2 )
+					),
+					'over_budget' => true,
+				),
+				200
+			);
+		}
 
 		// Light per-user throttle to avoid runaway loops.
 		if ( ! TTHM_Agent_Rate_Limiter::hit( 'session_5m', 'internal_' . $user_id ) ) {
@@ -354,6 +564,16 @@ class TTHM_Agent_REST_API {
 		$result = $client->send( $system, $history );
 
 		if ( empty( $result['ok'] ) ) {
+			TTHM_Agent_Log::add(
+				'chat_api_failed',
+				array(
+					'interface'     => 'internal',
+					'error'         => isset( $result['error'] ) ? $result['error'] : 'unknown',
+					'status'        => isset( $result['code'] ) ? $result['code'] : '',
+					'turns'         => count( $history ),
+					'system_length' => strlen( $system ),
+				)
+			);
 			return new WP_REST_Response(
 				array(
 					'reply' => TTHM_Agent_Anthropic_Client::friendly_error(),
@@ -369,8 +589,12 @@ class TTHM_Agent_REST_API {
 			'assistant',
 			$result['text'],
 			isset( $result['input_tokens'] ) ? $result['input_tokens'] : null,
-			isset( $result['output_tokens'] ) ? $result['output_tokens'] : null
+			isset( $result['output_tokens'] ) ? $result['output_tokens'] : null,
+			isset( $result['cache_write'] ) ? $result['cache_write'] : null,
+			isset( $result['cache_read'] ) ? $result['cache_read'] : null
 		);
+
+		TTHM_Agent_Budget::maybe_alert();
 
 		return new WP_REST_Response(
 			array(

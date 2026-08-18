@@ -31,10 +31,17 @@ class TTHM_Agent_Prompt_Builder {
 	/**
 	 * Build the assembled system prompt for an interface.
 	 *
+	 * Ordering matters. The persona and knowledge base are identical on every
+	 * turn and sit at the front so the whole block stays prompt-cacheable. Any
+	 * per-turn context, currently only the engagement nudge, goes last: it keeps
+	 * the cacheable prefix stable, and a model weights the end of its
+	 * instructions most heavily.
+	 *
 	 * @param string $interface 'public' or 'internal'.
+	 * @param array  $context   Per-turn flags. Supported: 'nudge' => bool.
 	 * @return string
 	 */
-	public function build( $interface ) {
+	public function build( $interface, $context = array() ) {
 		$interface = ( 'internal' === $interface ) ? 'internal' : 'public';
 
 		$kb      = new TTHM_Agent_KB();
@@ -54,9 +61,19 @@ class TTHM_Agent_Prompt_Builder {
 		}
 
 		if ( 'public' === $interface ) {
+			$directory = $this->page_directory_block();
+			if ( '' !== $directory ) {
+				$parts[] = $directory;
+			}
 			$parts[] = $this->qualification_instructions();
+			$parts[] = $this->final_grounding_reminder();
 		} else {
 			$parts[] = $this->internal_closing_instructions();
+		}
+
+		// Per-turn context last, after the stable, cacheable material.
+		if ( 'public' === $interface && ! empty( $context['nudge'] ) ) {
+			$parts[] = $this->nudge_directive();
 		}
 
 		/**
@@ -64,8 +81,65 @@ class TTHM_Agent_Prompt_Builder {
 		 *
 		 * @param string $prompt    The assembled prompt.
 		 * @param string $interface 'public' or 'internal'.
+		 * @param array  $context   Per-turn context flags.
 		 */
-		return apply_filters( 'tthm_agent_system_prompt', implode( "\n\n", $parts ), $interface );
+		return apply_filters( 'tthm_agent_system_prompt', implode( "\n\n", $parts ), $interface, $context );
+	}
+
+	/**
+	 * The "learn more" page directory block for the public prompt.
+	 *
+	 * Only URLs configured in Settings are listed, and the rules say the model
+	 * may not use anything else. That is what stops it inventing a plausible
+	 * looking tthm.com path and sending a visitor to a 404.
+	 *
+	 * @return string Empty when no directory is configured.
+	 */
+	private function page_directory_block() {
+		$pages = TTHM_Agent_Settings::page_directory();
+		if ( empty( $pages ) ) {
+			return '';
+		}
+
+		$lines   = array();
+		$lines[] = 'SITE PAGE DIRECTORY (for "learn more" recommendations)';
+		$lines[] = 'When a visitor wants more detail on a topic that has a page in the directory below, you can point them to it as a helpful next step. Rules:';
+		$lines[] = '- Answer the question first in your own words. Offer a page as a place to go deeper, not as a way to avoid answering.';
+		$lines[] = '- Only link to a URL listed in the directory. Never guess, shorten, or invent a URL. If no page fits, do not force one.';
+		$lines[] = '- Keep it to one link per reply, and do not add a link to every message. Recommend a page only when it genuinely helps.';
+		$lines[] = '- A page link never replaces a handoff. If the visitor shows buying interest, follow the qualification instructions first.';
+		$lines[] = '';
+		$lines[] = 'Directory:';
+		foreach ( $pages as $page ) {
+			$lines[] = '- ' . $page['label'] . ': ' . $page['url'];
+		}
+
+		return implode( "\n", $lines );
+	}
+
+	/**
+	 * One-line grounding reminder, last in the stable public prompt.
+	 *
+	 * Without it the final thing the model reads is marker mechanics rather than
+	 * the rule that actually matters.
+	 *
+	 * @return string
+	 */
+	private function final_grounding_reminder() {
+		return 'Final reminder: everything you tell the person must come from the approved knowledge above. If it is not there, you do not have it, so say so and offer the TTHM team. Keep it short, plain, and in your own voice.';
+	}
+
+	/**
+	 * The engagement-nudge directive, injected for a single turn.
+	 *
+	 * The plugin counts the exchanges and decides when this appears. Asking the
+	 * model to count its own turns is unreliable; owning the counter here makes
+	 * the behaviour deterministic and fires it exactly once per conversation.
+	 *
+	 * @return string
+	 */
+	private function nudge_directive() {
+		return 'This visitor has been engaged for a while without a handoff. If it fits naturally, invite them to connect with the TTHM team and offer to pass their details along. Ask once. If they decline, keep helping and do not ask again.';
 	}
 
 	/**
@@ -116,6 +190,7 @@ class TTHM_Agent_Prompt_Builder {
 		$lines[] = '- Fill any fields you actually know from the conversation; use null for anything you do not know. Never guess or fabricate contact details.';
 		$lines[] = '- "vertical", if known, should be one the person named or clearly implied (for example a municipality, a school district, a labor union, a utility cooperative).';
 		$lines[] = '- Emit at most one marker per reply. Do not emit a marker just because the person is friendly or curious; the trigger must be explicit.';
+		$lines[] = '- If a trigger is met but you do not yet have the person\'s contact details, still emit the marker with null fields, and in your visible reply ask for the name, email, and organization so the team can follow up.';
 		$lines[] = '- Still answer the person naturally in the visible part of your reply, and let them know a TTHM team member will follow up.';
 
 		return implode( "\n", $lines );

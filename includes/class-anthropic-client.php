@@ -22,6 +22,13 @@ class TTHM_Agent_Anthropic_Client {
 	const TIMEOUT = 30;
 
 	/**
+	 * Model used by the in-flight request, for log context.
+	 *
+	 * @var string
+	 */
+	private $last_model = '';
+
+	/**
 	 * Send a messages request.
 	 *
 	 * @param string $system   Assembled system prompt.
@@ -32,7 +39,7 @@ class TTHM_Agent_Anthropic_Client {
 	public function send( $system, array $messages, array $args = array() ) {
 		$api_key = TTHM_Agent_Crypto::get_api_key();
 		if ( '' === $api_key ) {
-			$this->log( 'No API key configured.' );
+			$this->log( 'api_not_configured' );
 			return array(
 				'ok'    => false,
 				'error' => 'not_configured',
@@ -41,6 +48,9 @@ class TTHM_Agent_Anthropic_Client {
 
 		$model      = isset( $args['model'] ) ? $args['model'] : TTHM_Agent_Settings::model();
 		$max_tokens = isset( $args['max_tokens'] ) ? (int) $args['max_tokens'] : TTHM_Agent_Settings::max_tokens();
+
+		// Carried into log entries so a failure names the model that failed.
+		$this->last_model = (string) $model;
 
 		$body = array(
 			'model'      => $model,
@@ -83,7 +93,14 @@ class TTHM_Agent_Anthropic_Client {
 			$response = wp_remote_post( TTHM_AGENT_API_ENDPOINT, $request );
 
 			if ( is_wp_error( $response ) ) {
-				$this->log( 'Transport error: ' . $response->get_error_message() );
+				$this->log(
+					'api_transport_error',
+					array(
+						'attempt' => $attempts,
+						'wp_code' => $response->get_error_code(),
+						'detail'  => $response->get_error_message(),
+					)
+				);
 				if ( $attempts < $max ) {
 					usleep( 750000 ); // 0.75s backoff.
 					continue;
@@ -103,12 +120,47 @@ class TTHM_Agent_Anthropic_Client {
 
 			// Retry once on overload / rate limit / server error.
 			if ( in_array( $code, array( 429, 500, 502, 503, 529 ), true ) && $attempts < $max ) {
-				$this->log( "Retryable API status {$code}; retrying." );
+				$this->log(
+					'api_retrying',
+					array(
+						'status'  => $code,
+						'attempt' => $attempts,
+					),
+					'warning'
+				);
 				usleep( 1000000 ); // 1s backoff.
 				continue;
 			}
 
-			$this->log( "API returned status {$code}: " . substr( $raw, 0, 500 ) );
+			$detail = self::extract_api_error( $raw );
+
+			// A 401 is not a transient failure, it is a dead key: expired,
+			// revoked, or wrong. Record it so the admin banner can say so
+			// instead of showing the same "trouble connecting" as a network blip.
+			if ( 401 === $code || false !== stripos( $detail, 'authentication_error' ) ) {
+				update_option( TTHM_Agent_Settings::OPT_KEY_REJECTED, time(), false );
+				$this->log(
+					'api_key_rejected',
+					array(
+						'status' => $code,
+						'detail' => $detail,
+					)
+				);
+				return array(
+					'ok'    => false,
+					'error' => 'key_rejected',
+					'code'  => $code,
+				);
+			}
+
+			$this->log(
+				'api_error',
+				array(
+					'status' => $code,
+					'model'  => $this->last_model,
+					'detail' => $detail,
+				)
+			);
 			return array(
 				'ok'    => false,
 				'error' => 'api_error',
@@ -131,7 +183,7 @@ class TTHM_Agent_Anthropic_Client {
 	private function parse_success( $raw ) {
 		$data = json_decode( $raw, true );
 		if ( ! is_array( $data ) ) {
-			$this->log( 'Could not decode API response JSON.' );
+			$this->log( 'api_bad_json', array( 'body' => substr( (string) $raw, 0, 200 ) ) );
 			return array(
 				'ok'    => false,
 				'error' => 'bad_json',
@@ -146,6 +198,12 @@ class TTHM_Agent_Anthropic_Client {
 					$text .= $block['text'];
 				}
 			}
+		}
+
+		// The key just worked, so drop any recorded rejection. Covers the case
+		// where someone fixed the key without going through the settings form.
+		if ( get_option( TTHM_Agent_Settings::OPT_KEY_REJECTED, false ) ) {
+			delete_option( TTHM_Agent_Settings::OPT_KEY_REJECTED );
 		}
 
 		return array(
@@ -192,13 +250,42 @@ class TTHM_Agent_Anthropic_Client {
 	}
 
 	/**
-	 * Write a line to the debug log when WP_DEBUG is on. Never logs the key.
+	 * Pull the human-readable part out of an Anthropic error body.
 	 *
-	 * @param string $message Message.
+	 * The API returns {"type":"error","error":{"type":"...","message":"..."}}.
+	 * That message is the thing worth reading (a wrong model id, an expired key,
+	 * a credit problem), so surface it rather than 500 characters of JSON.
+	 *
+	 * @param string $raw Response body.
+	 * @return string
 	 */
-	private function log( $message ) {
+	private static function extract_api_error( $raw ) {
+		$data = json_decode( (string) $raw, true );
+		if ( is_array( $data ) && isset( $data['error'] ) && is_array( $data['error'] ) ) {
+			$type    = isset( $data['error']['type'] ) ? (string) $data['error']['type'] : '';
+			$message = isset( $data['error']['message'] ) ? (string) $data['error']['message'] : '';
+			$joined  = trim( $type . ': ' . $message, ': ' );
+			if ( '' !== $joined ) {
+				return $joined;
+			}
+		}
+		return substr( (string) $raw, 0, 300 );
+	}
+
+	/**
+	 * Record a diagnostic event. Never logs the key.
+	 *
+	 * @param string $event   Event slug.
+	 * @param array  $context Context map.
+	 * @param string $level   Severity.
+	 */
+	private function log( $event, $context = array(), $level = 'error' ) {
+		if ( class_exists( 'TTHM_Agent_Log' ) ) {
+			TTHM_Agent_Log::add( $event, $context, $level );
+			return;
+		}
 		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-			error_log( '[TTHM Agent] ' . $message ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+			error_log( '[TTHM Agent] ' . $event ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 		}
 	}
 }
