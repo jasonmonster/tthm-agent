@@ -274,24 +274,16 @@ class TTHM_Agent_REST_API {
 
 		$ip_hash = TTHM_Agent_Rate_Limiter::hash_ip( TTHM_Agent_Rate_Limiter::client_ip() );
 
-		// Rate limits.
+		// Rate limits. Routed through the same graceful fallback as the budget
+		// cutoff below: persist the turn (so the admin log isn't silently
+		// missing messages), try to capture contact details opportunistically,
+		// and point the visitor at a human instead of a dead-end "slow down"
+		// reply that would otherwise repeat for the rest of the window.
 		if ( ! TTHM_Agent_Rate_Limiter::hit( 'session_5m', $token ) ) {
-			return new WP_REST_Response(
-				array(
-					'reply'   => __( 'You\'re sending messages quickly — give me a moment to catch up, then try again.', 'tthm-agent' ),
-					'limited' => true,
-				),
-				200
-			);
+			return $this->handle_chat_rate_limited( $conversation, $message, 'session_5m' );
 		}
 		if ( ! TTHM_Agent_Rate_Limiter::hit( 'ip_1h', $ip_hash ) ) {
-			return new WP_REST_Response(
-				array(
-					'reply'   => __( 'We\'ve hit the message limit for now. Please reach the TTHM team at 303.813.0800.', 'tthm-agent' ),
-					'limited' => true,
-				),
-				200
-			);
+			return $this->handle_chat_rate_limited( $conversation, $message, 'ip_1h' );
 		}
 
 		// Hard cap on conversation length.
@@ -429,6 +421,71 @@ class TTHM_Agent_REST_API {
 		}
 
 		return new WP_REST_Response( array( 'nonce' => wp_create_nonce( 'wp_rest' ) ), 200 );
+	}
+
+	/**
+	 * Public chat while a rate limit has tripped.
+	 *
+	 * Mirrors handle_chat_over_budget() below: no further API call this turn,
+	 * the turn is still persisted so the transcript and admin log are not
+	 * silently missing messages while the limiter is tripped, and anything that
+	 * looks like contact details is captured so an engaged visitor who typed
+	 * quickly is not simply lost. The window is short (minutes), so this is a
+	 * one-turn nudge toward a human rather than a permanent state.
+	 *
+	 * @param object $conversation Conversation row.
+	 * @param string $message      The visitor's message.
+	 * @param string $reason       Which limiter tripped ('session_5m' or 'ip_1h'), for the log.
+	 * @return WP_REST_Response
+	 */
+	private function handle_chat_rate_limited( $conversation, $message, $reason ) {
+		TTHM_Agent_Conversation::add_message( $conversation->id, 'user', $message );
+
+		$contact  = TTHM_Agent_Lead::extract_contact( $message );
+		$captured = false;
+
+		if ( '' !== $contact['email'] || '' !== $contact['phone'] ) {
+			$fresh = TTHM_Agent_Conversation::get( $conversation->id );
+
+			$lead_id = TTHM_Agent_Lead::record_from_conversation(
+				$fresh,
+				array_merge( $contact, array( 'trigger' => 'rate_limited' ) ),
+				// Summarizing would mean another API call, which defeats the point of
+				// backing off. The transcript still goes out with the notification.
+				array(
+					'summarize' => false,
+					'summary'   => __( 'Captured while the visitor was rate-limited, so there is no generated summary. The full transcript is below.', 'tthm-agent' ),
+				)
+			);
+
+			$captured = (bool) $lead_id;
+		}
+
+		if ( $captured ) {
+			$reply = __( 'Thanks — I have passed that along and someone from the TTHM team will be in touch. If you would rather not wait, the office number is 303.813.0800.', 'tthm-agent' );
+		} else {
+			$reply = __( 'This chat is getting a lot of messages through right now. The fastest way to reach the team directly is 303.813.0800, or leave your name, email, and organization here and I will pass it on.', 'tthm-agent' );
+		}
+
+		TTHM_Agent_Conversation::add_message( $conversation->id, 'assistant', $reply );
+
+		TTHM_Agent_Log::add(
+			'chat_rate_limited',
+			array(
+				'reason'   => $reason,
+				'captured' => $captured,
+			),
+			'warning'
+		);
+
+		return new WP_REST_Response(
+			array(
+				'reply'     => $reply,
+				'limited'   => true,
+				'qualified' => $captured,
+			),
+			200
+		);
 	}
 
 	/**

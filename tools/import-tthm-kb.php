@@ -164,7 +164,7 @@ Gabby Graphic Texts are effective tools for improving voter outcomes including:
 KB );
 
 $entries[] = array( 'title' => 'Direct to Voicemail', 'cat' => 'service', 'scope' => 'both', 'content' => <<<'KB'
-Direct to Voicemail (sometimes called "ringless voicemail," an inaccurate but often used term) delivers a message straight to a mobile voicemail inbox without the nuisance of multiple rings. The recipient sees a voicemail notification rather than a missed call. No opt-in is required.
+Direct to Voicemail (sometimes called "ringless voicemail," an inaccurate but often used term) delivers a message straight to a mobile phone's Visual Voicemail inbox. The phone may ring once before the message delivers — it is not a fully silent, no-ring drop. The recipient sees a voicemail notification rather than a full incoming call. No opt-in is required.
 KB );
 
 $entries[] = array( 'title' => 'Voice Broadcasts', 'cat' => 'service', 'scope' => 'both', 'content' => <<<'KB'

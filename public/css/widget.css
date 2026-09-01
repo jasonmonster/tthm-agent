@@ -42,6 +42,9 @@
 .tthm-agent-launcher:hover { transform: translateY( -2px ); box-shadow: 0 10px 26px rgba( 0, 0, 0, 0.28 ); }
 .tthm-agent-launcher:focus-visible { outline: 3px solid var(--tthm-accent); outline-offset: 3px; }
 .tthm-agent-launcher svg { width: 28px; height: 28px; fill: currentColor; }
+/* [hidden] is only a UA rule, so the author display:flex above would
+   otherwise win — same reasoning as .tthm-agent-iconbtn[hidden] below. */
+.tthm-agent-launcher[hidden] { display: none; }
 
 /* Panel */
 .tthm-agent-panel {
@@ -188,6 +191,12 @@
 	color: #fff;
 	border-bottom-right-radius: 4px;
 }
+.tthm-agent-msg a {
+	text-decoration: underline;
+	word-break: break-word;
+}
+.tthm-agent-msg-bot a { color: var(--tthm-accent); }
+.tthm-agent-msg-user a { color: inherit; }
 
 /* Typing indicator */
 .tthm-agent-typing {
@@ -271,8 +280,27 @@
 		max-height: 100vh;
 		border-radius: 0;
 	}
+	/* Progressive enhancement: browsers that understand dvh (iOS Safari 15.4+)
+	   use it and get a panel that tracks the dynamic toolbar and the on-screen
+	   keyboard instead of the larger, stale 100vh layout viewport. Browsers
+	   that don't understand dvh ignore these lines entirely and keep 100vh
+	   above, so this is safe to layer on rather than replace. */
+	.tthm-agent-panel {
+		height: 100dvh;
+		max-height: 100dvh;
+	}
 	.tthm-agent-root.tthm-agent-bottom-right .tthm-agent-panel,
 	.tthm-agent-root.tthm-agent-bottom-left .tthm-agent-panel { right: 0; left: 0; }
+
+	/* iOS Safari zooms the whole page in when a focused input's computed
+	   font-size is under 16px, and the widget's panel does not reliably
+	   settle back afterward inside a fixed, full-screen layout — the likely
+	   cause of typed text not appearing until Send, and the input staying
+	   partly offscreen even after pinching back out. 16px avoids the zoom
+	   entirely rather than trying to recover from it. */
+	.tthm-agent-composer textarea {
+		font-size: 16px;
+	}
 }
 
 @media ( prefers-reduced-motion: reduce ) {

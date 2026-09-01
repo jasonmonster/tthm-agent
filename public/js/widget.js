@@ -245,10 +245,68 @@
 	/* Rendering                                                          */
 	/* ------------------------------------------------------------------ */
 
+	/**
+	 * Recognizes markdown links, **bold**, bare URLs, and US-style phone
+	 * numbers in a plain-text reply and turns them into real elements.
+	 *
+	 * Deliberately not innerHTML with a regex-built string: every fragment is
+	 * appended as a text node, and only the specific tokens matched below ever
+	 * become an element, with href/textContent set as properties rather than
+	 * parsed markup. That keeps this exactly as safe against injection as the
+	 * plain textContent it replaces, from either the model or the visitor's
+	 * own typed text.
+	 *
+	 * @param {HTMLElement} container Element to fill.
+	 * @param {string}      text      Raw message text.
+	 */
+	var RICH_TEXT_RE = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|(https?:\/\/[^\s<>"')\]]+)|(\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4})/g;
+
+	function appendLink( container, label, url ) {
+		var a = document.createElement( 'a' );
+		a.href = url;
+		a.target = '_blank';
+		a.rel = 'noopener noreferrer';
+		a.textContent = label;
+		container.appendChild( a );
+	}
+
+	function appendPhoneLink( container, phone ) {
+		var a = document.createElement( 'a' );
+		a.href = 'tel:' + phone.replace( /[^\d+]/g, '' );
+		a.textContent = phone;
+		container.appendChild( a );
+	}
+
+	function renderRichText( container, text ) {
+		RICH_TEXT_RE.lastIndex = 0;
+		var lastIndex = 0;
+		var match;
+		while ( ( match = RICH_TEXT_RE.exec( text ) ) !== null ) {
+			if ( match.index > lastIndex ) {
+				container.appendChild( document.createTextNode( text.slice( lastIndex, match.index ) ) );
+			}
+			if ( undefined !== match[ 1 ] ) {
+				appendLink( container, match[ 1 ], match[ 2 ] );
+			} else if ( undefined !== match[ 3 ] ) {
+				var strong = document.createElement( 'strong' );
+				strong.textContent = match[ 3 ];
+				container.appendChild( strong );
+			} else if ( undefined !== match[ 4 ] ) {
+				appendLink( container, match[ 4 ], match[ 4 ] );
+			} else if ( undefined !== match[ 5 ] ) {
+				appendPhoneLink( container, match[ 5 ] );
+			}
+			lastIndex = RICH_TEXT_RE.lastIndex;
+		}
+		if ( lastIndex < text.length ) {
+			container.appendChild( document.createTextNode( text.slice( lastIndex ) ) );
+		}
+	}
+
 	function addMessage( role, text, persist ) {
 		var div = document.createElement( 'div' );
 		div.className = 'tthm-agent-msg ' + ( 'user' === role ? 'tthm-agent-msg-user' : 'tthm-agent-msg-bot' );
-		div.textContent = text; // textContent prevents any HTML injection.
+		renderRichText( div, text );
 		els.messages.appendChild( div );
 		els.messages.scrollTop = els.messages.scrollHeight;
 
@@ -310,6 +368,12 @@
 	function open() {
 		state.open = true;
 		els.panel.hidden = false;
+		// Hidden while the panel is open, not just re-styled: below the mobile
+		// breakpoint the fullscreen panel and the fixed-position launcher used
+		// to occupy the same corner, with the launcher pinned on top and
+		// partly covering Send. There's no reason to show "open chat" while
+		// chat is already open, on any viewport.
+		els.launcher.hidden = true;
 		els.launcher.setAttribute( 'aria-expanded', 'true' );
 
 		if ( ! state.started ) {
@@ -327,6 +391,7 @@
 		if ( els.confirm ) {
 			els.confirm.hidden = true;
 		}
+		els.launcher.hidden = false;
 		els.launcher.setAttribute( 'aria-expanded', 'false' );
 		els.launcher.focus();
 	}
